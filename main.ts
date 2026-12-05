@@ -30,9 +30,11 @@ const steps = 5;
 const model = "@cf/qwen/qwen3.8-27b";
 /** KiwiMix-XL https://civitai.com/models/264709 */
 const imageModel = { id: 264709, version: "V3" };
+// NoobAI-XL 系は品質タグが前提
 const imagePrompt =
-  "1girl, solo, cat ears, cat tail, sleepy smile, messy hair, oversized shirt, upper body, bright cheerful atmosphere, minimal details, cute";
-const imageNegative = "multiple tails, two tails";
+  "masterpiece, best quality, amazing quality, very aesthetic, absurdres, newest, 1girl, solo, cat ears, cat tail, dark brown hair, sleepy smile, messy hair, oversized shirt, upper body, cute";
+const imageNegative =
+  "worst quality, low quality, lowres, blurry, jpeg artifacts, bad anatomy, bad hands, text, watermark, signature, multiple tails, two tails";
 const usage = `\
 https://github.com/kou029w/daraz-llm
 
@@ -125,7 +127,7 @@ async function verifyChannel(env: Env, channel: string, sig: string) {
   return crypto.subtle.verify("HMAC", await hmacKey(env.SLACK_SIGNING_SECRET), bytes, enc.encode(`civitai:${channel}`));
 }
 
-/** 画像の生成を依頼する。完成すると Civitai が callback を呼ぶ */
+/** 画像の生成を依頼して生成パラメータを得る。完成すると Civitai が callback を呼ぶ */
 async function generate({ env, channel, origin }: Ctx, prompt: string) {
   const model = await fetch(`https://civitai.com/api/v1/models/${imageModel.id}`);
   if (!model.ok) throw new Error(`Civitai ${model.status} ${await model.text()}`);
@@ -135,6 +137,19 @@ async function generate({ env, channel, origin }: Ctx, prompt: string) {
   const callback = new URL("/civitai", origin);
   callback.searchParams.set("channel", channel);
   callback.searchParams.set("sig", await sign(env, channel));
+  const input = {
+    model: `urn:air:sdxl:checkpoint:civitai:${imageModel.id}@${version.id}`,
+    prompt: [imagePrompt, prompt].filter(Boolean).join(", "),
+    negativePrompt: imageNegative,
+    scheduler: "eulerA",
+    steps: 28,
+    cfgScale: 5,
+    width: 832,
+    height: 1216,
+    seed: Math.floor(Math.random() * 2 ** 32),
+    clipSkip: 2,
+    quantity: 1,
+  };
   await civitai(env, "/v2/consumer/workflows", {
     method: "POST",
     body: JSON.stringify({
@@ -150,23 +165,12 @@ async function generate({ env, channel, origin }: Ctx, prompt: string) {
       steps: [
         {
           $type: "textToImage",
-          input: {
-            model: `urn:air:sdxl:checkpoint:civitai:${imageModel.id}@${version.id}`,
-            prompt: [imagePrompt, prompt].filter(Boolean).join(", "),
-            negativePrompt: imageNegative,
-            scheduler: "eulerA",
-            steps: 28,
-            cfgScale: 5,
-            width: 832,
-            height: 1216,
-            seed: Math.floor(Math.random() * 2 ** 32),
-            clipSkip: 2,
-            quantity: 1,
-          },
+          input,
         },
       ],
     }),
   });
+  return { ...input, model: `KiwiMix-XL ${imageModel.version} (${input.model})` };
 }
 
 /** Civitai からの完了通知を受けて画像を投稿する */
@@ -208,8 +212,8 @@ async function upload(env: Env, channel: string, data: ArrayBuffer, filename: st
 
 const run: Record<string, (ctx: Ctx, arg: string) => Promise<string>> = {
   image: async (ctx, prompt) => {
-    await generate(ctx, prompt.trim());
-    return "画像の生成を依頼した。完成したら自動で投稿される";
+    const params = await generate(ctx, prompt.trim());
+    return `画像の生成を依頼した。完成したら自動で投稿される。生成パラメータ: ${JSON.stringify(params)}`;
   },
   search: async ({ env }, query) =>
     (await env.AI.websearch({ gatewayId: "default", query, limit: 5 })).text(),
