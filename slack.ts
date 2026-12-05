@@ -20,15 +20,16 @@ export async function verify(req: Request, body: string, secret: string) {
   return safeEqual(`v0=${await hmac(secret, `v0:${ts}:${body}`)}`, sig);
 }
 
-/** JSON で送る。form: JSON 非対応のメソッド (files.getUploadURLExternal) 用 */
-export async function slack(env: Env, method: string, params: Record<string, unknown>, form = false) {
+/** JSON で送る。JSON 非対応のメソッドには URLSearchParams を渡す */
+export async function slack(env: Env, method: string, params: Record<string, unknown> | URLSearchParams) {
+  const form = params instanceof URLSearchParams;
   const res = await fetch(`https://slack.com/api/${method}`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${env.SLACK_BOT_TOKEN}`,
       ...(!form && { "content-type": "application/json; charset=utf-8" }),
     },
-    body: form ? new URLSearchParams(params as Record<string, string>) : JSON.stringify(params),
+    body: form ? params : JSON.stringify(params),
   });
   const json = await res.json<any>();
   if (!json.ok) throw new Error(json.error);
@@ -37,10 +38,11 @@ export async function slack(env: Env, method: string, params: Record<string, unk
 
 /** Slack にファイルをアップロードして投稿する */
 export async function upload(env: Env, channel: string, data: ArrayBuffer, filename: string) {
-  const { upload_url, file_id } = await slack(env, "files.getUploadURLExternal", {
-    filename,
-    length: String(data.byteLength),
-  }, true);
+  const { upload_url, file_id } = await slack(
+    env,
+    "files.getUploadURLExternal",
+    new URLSearchParams({ filename, length: String(data.byteLength) }),
+  );
   const res = await fetch(upload_url, {
     method: "POST",
     headers: { "content-type": "application/octet-stream" },
