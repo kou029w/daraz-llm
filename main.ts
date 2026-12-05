@@ -167,7 +167,10 @@ async function reply(ctx: Ctx, bot: string, schedule?: string, trigger?: any) {
   // https://docs.slack.dev/reference/methods/agents.sessions.setStatus
   const thread_ts = trigger?.thread_ts ?? trigger?.ts;
   const status = (status: "processing" | "active") =>
-    thread_ts && slack(env, "agents.sessions.setStatus", { channel_id: channel, thread_ts, status }).catch(console.error);
+    thread_ts &&
+    slack(env, "agents.sessions.setStatus", { channel_id: channel, thread_ts, status }).catch((error) =>
+      console.error("agents.sessions.setStatus", { channel_id: channel, thread_ts, status }, error),
+    );
   try {
     await status("processing");
     const messages = await history(env, channel, bot, trigger);
