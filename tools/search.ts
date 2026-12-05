@@ -5,7 +5,7 @@ import type { Ctx, Schema } from "../types";
 export const schema = {
   type: "function",
   function: {
-    name: "websearch",
+    name: "search",
     description: "Web を検索して URL とタイトルの一覧を得る",
     parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
   },
