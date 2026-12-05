@@ -61,7 +61,7 @@ const tool = (name: string, description: string, arg: string) => ({
 const tools = [
   tool("search", "Web を検索して URL とタイトルの一覧を得る", "query"),
   tool("fetch", "URL のページ本文をテキストで得る", "url"),
-  tool("weather", "気象庁の天気予報 (3日詳細・週間) を得る。area は府県予報区の名前 (例: 鳥取, 東京, 宗谷)。weatherCodes の百の位は 1 晴, 2 曇, 3 雨, 4 雪", "area"),
+  tool("weather", "気象庁の天気予報 (3日詳細・週間) を得る。area は府県予報区の名前 (例: 鳥取, 東京, 宗谷)", "area"),
   tool("js", "JavaScript を実行し最後の式の値を得る。ネットワーク不可", "code"),
   tool(
     "image",
@@ -80,11 +80,18 @@ const run: Record<string, (ctx: Ctx, arg: string) => Promise<string>> = {
   search: async ({ env }, query) => (await env.AI.websearch({ gatewayId: "default", query, limit: 5 })).text(),
   fetch: async (_, url) => text(await (await fetch(url, { signal: AbortSignal.timeout(5_000) })).text()),
   weather: async (_, area) => {
-    const get = (path: string) => fetch(`https://www.jma.go.jp/bosai/${path}.json`, { signal: AbortSignal.timeout(5_000) });
-    const { offices } = await (await get("common/const/area")).json<any>();
+    const get = (path: string) => fetch(`https://www.jma.go.jp/bosai/${path}`, { signal: AbortSignal.timeout(5_000) });
+    const { offices } = await (await get("common/const/area.json")).json<any>();
     const code = Object.keys(offices).find((k) => offices[k].name.includes(area.trim()));
     if (!code) return `該当なし。府県予報区: ${Object.values<any>(offices).map((o) => o.name).join(" ")}`;
-    return (await get(`forecast/data/forecast/${code}`)).text();
+    // 天気コードの表は予報ページの TELOPS にある: 100:["100.svg","500.svg","100","\u6674","CLEAR"]
+    const telops = Object.fromEntries(
+      [...(await (await get("forecast/")).text()).matchAll(/(\d{3}):\["[^"]*","[^"]*","\d+","([^"]*)"/g)].map(
+        ([, c, t]) => [c, JSON.parse(`"${t}"`)],
+      ),
+    );
+    const forecast = await (await get(`forecast/data/forecast/${code}.json`)).json();
+    return JSON.stringify(forecast, (k, v) => (k === "weatherCodes" ? v.map((c: string) => telops[c] ?? c) : v));
   },
   js: async (_, code) => {
     let i = 0;
