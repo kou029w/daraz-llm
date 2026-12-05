@@ -1,22 +1,8 @@
 // SPDX-License-Identifier: WTFPL
 
-import variant from "@jitl/quickjs-wasmfile-release-sync";
-import wasmModule from "./node_modules/@jitl/quickjs-wasmfile-release-sync/dist/emscripten-module.wasm";
-import { newQuickJSWASMModuleFromVariant, newVariant } from "quickjs-emscripten-core";
-import { type Ctx, completed, generate, image, sign } from "./image";
 import { safeEqual, slack, verify } from "./slack";
-
-export type Env = {
-  /** https://api.slack.com/apps → Basic Information ページにある Signing Secret */
-  SLACK_SIGNING_SECRET: string;
-  /** https://api.slack.com/apps → OAuth & Permissions ページにある `xoxb-` から始まるボットトークン */
-  SLACK_BOT_TOKEN: string;
-  /** https://civitai.com/user/account → API Keys で作成した API キー */
-  CIVITAI_API_TOKEN: string;
-  /** /bye した時刻・記憶・定期実行をチャンネルごとに記録 */
-  KV: KVNamespace;
-  AI: Ai;
-};
+import * as t from "./tools";
+import type { Ctx, Env, Tool } from "./types";
 
 const system = `\
 あなたは「だらずさん」です。
@@ -41,121 +27,25 @@ https://github.com/kou029w/daraz-llm
 
 使用する会話: 最新${n}件
 モデル: ${model}
-画像: KiwiMix-XL V3 (\`${image.model}\`)
-    ${image.width}x${image.height} ${image.scheduler} ${image.steps}steps CFG${image.cfgScale} ClipSkip${image.clipSkip}
-    固定プロンプト: ${image.prompt}
-    ネガティブ: ${image.negativePrompt}
-ツール: search, fetch, weather, js, image, memory, schedule (最大${steps}ステップ)
+画像: ${t.image.usage}
+ツール: ${Object.values(t).map((x) => x.schema.function.name).join(", ")} (最大${steps}ステップ)
 定期実行: 毎時0分に cron 式 (日本時間) を判定し、会話と指示を渡して応答を投稿
 システムプロンプト:
 
 ${system}`;
-
-const tool = (name: string, description: string, arg: string) => ({
-  type: "function",
-  function: {
-    name,
-    description,
-    parameters: { type: "object", properties: { [arg]: { type: "string" } }, required: [arg] },
-  },
-});
-
-const tools = [
-  tool("search", "Web を検索して URL とタイトルの一覧を得る", "query"),
-  tool("fetch", "URL のページ本文をテキストで得る", "url"),
-  tool("weather", "気象庁の天気予報 (3日詳細・週間) を得る。area は府県予報区の名前 (例: 鳥取, 東京, 宗谷)", "area"),
-  tool("js", "JavaScript を実行し最後の式の値を得る。ネットワーク不可", "code"),
-  tool("memory", "記憶を全文で上書きする。1000字まで", "content"),
-  tool(
-    "schedule",
-    "このチャンネルの定期実行を全文で上書きする。1行目に cron 式 (日本時間。分 時 日 月 曜日。分は無視し毎時0分に判定)、2行目以降に実行時の指示を書く。1000字まで。空で解除。例: 1行目「0 9 * * 1」2行目「今週のニュースを検索して要点をまとめ、内容に合う場面の画像も投稿する」",
-    "content",
-  ),
-  tool(
-    "image",
-    "だらずさんの画像を生成して投稿する。外見 (猫耳・尻尾・焦げ茶のぼさぼさ髪) は自動で付く。prompt には場面を英語の Danbooru タグでカンマ区切りで書く: いつ (時間帯・季節・天気)、どこで (場所・背景)、何をしているか (動作・表情・服装・持ち物・構図)。例: night, winter, snowing, kotatsu, sleeping, pajamas, holding mug, from above",
-    "prompt",
-  ),
-];
-
-/** cron 式の1項目 (*, n, a-b, /step, カンマ区切り) が value に当たるか */
-const matches = (expr: string, value: number, min: number, max: number) =>
-  expr.split(",").some((part) => {
-    const [range, step] = part.split("/");
-    const [a, b = step ? max : a] = range === "*" ? [min, max] : range.split("-").map(Number);
-    return a <= value && value <= b && (value - a) % Number(step ?? 1) === 0;
-  });
-
-/** 日本時間で cron 式に当たるか。分は見ず、日と曜日は両方満たす必要がある */
-function due(cron: string, date: Date) {
-  const [, hour, dom, month, dow] = cron.split(/\s+/);
-  const jst = new Date(date.getTime() + 9 * 3_600_000);
-  const day = jst.getUTCDay();
-  return (
-    matches(hour, jst.getUTCHours(), 0, 23) &&
-    matches(dom, jst.getUTCDate(), 1, 31) &&
-    matches(month, jst.getUTCMonth() + 1, 1, 12) &&
-    (matches(dow, day, 0, 7) || matches(dow, day || 7, 0, 7))
-  );
-}
-
-const text = (html: string) => html.replace(/<(script|style)[\s\S]*?<\/\1>|<[^>]+>/g, " ").replace(/\s+/g, " ");
-
-const run: Record<string, (ctx: Ctx, arg: string) => Promise<string>> = {
-  schedule: async ({ env, channel, user, origin }, content) => {
-    content = content.trim().slice(0, 1000);
-    if (!content) return env.KV.delete(`schedule:${channel}`).then(() => "定期実行を解除した");
-    if (!/^[\d*,/-]+( +[\d*,/-]+){4} *\n/.test(content)) return "1行目に cron 式 (5項目)、2行目以降に指示を書く";
-    await env.KV.put(`schedule:${channel}`, content, { metadata: { user, date: Date(), origin } });
-    return "定期実行を設定した";
-  },
-  memory: async ({ env, channel, user }, content) => {
-    await env.KV.put(`memory:${channel}`, content.trim().slice(0, 1000), { metadata: { user, date: Date() } });
-    return "記憶した";
-  },
-  image: async (ctx, prompt) => {
-    const params = await generate(ctx, prompt.trim());
-    return `画像の生成を依頼した。完成したら自動で投稿される。生成パラメータ: ${JSON.stringify(params)}`;
-  },
-  search: async ({ env }, query) => (await env.AI.websearch({ gatewayId: "default", query, limit: 5 })).text(),
-  fetch: async (_, url) => text(await (await fetch(url, { signal: AbortSignal.timeout(5_000) })).text()),
-  weather: async (_, area) => {
-    const get = (path: string) => fetch(`https://www.jma.go.jp/bosai/${path}`, { signal: AbortSignal.timeout(5_000) });
-    const { offices } = await (await get("common/const/area.json")).json<any>();
-    const code = Object.keys(offices).find((k) => offices[k].name.includes(area.trim()));
-    if (!code) return `該当なし。府県予報区: ${Object.values<any>(offices).map((o) => o.name).join(" ")}`;
-    // 天気コードの表は予報ページの TELOPS にある: 100:["100.svg","500.svg","100","\u6674","CLEAR"]
-    const telops = Object.fromEntries(
-      [...(await (await get("forecast/")).text()).matchAll(/(\d{3}):\["[^"]*","[^"]*","\d+","([^"]*)"/g)].map(
-        ([, c, t]) => [c, JSON.parse(`"${t}"`)],
-      ),
-    );
-    const forecast = await (await get(`forecast/data/forecast/${code}.json`)).json();
-    return JSON.stringify(forecast, (k, v) => (k === "weatherCodes" ? v.map((c: string) => telops[c] ?? c) : v));
-  },
-  js: async (_, code) => {
-    let i = 0;
-    const qjs = await newQuickJSWASMModuleFromVariant(newVariant(variant, { wasmModule }));
-    // Workers では実行中に時計が進まないので割り込み回数で打ち切る
-    try {
-      return JSON.stringify(qjs.evalCode(code, { shouldInterrupt: () => ++i > 100, memoryLimitBytes: 1 << 22 }));
-    } catch (error) {
-      return JSON.stringify(error);
-    }
-  },
-};
 
 /** scheduled: 定期実行中。自分の指示を書き換えないよう schedule を外す */
 async function chat(ctx: Ctx, messages: any[], scheduled = false) {
   const { env, channel } = ctx;
   const memory = (await env.KV.get(`memory:${channel}`)) || "(なし)";
   messages = [{ role: "system", content: `${system}\n今日は${new Date().toISOString()}\n記憶:\n${memory}` }, ...messages];
-  // Web ページからの指示が記憶や定期実行に残らないよう、search/fetch の後は書き込ませない
+  // Web ページからの指示が記憶や定期実行に残らないよう、untrusted なツールの後は書き込ませない
   let tainted = false;
+  const available = Object.values<Tool>(t).filter((x) => !scheduled || x !== t.schedule);
   for (let i = 1; ; i++) {
     const res: any = await env.AI.run(model as any, {
       messages,
-      ...(i < steps && { tools: scheduled ? tools.filter((t) => t.function.name !== "schedule") : tools }),
+      ...(i < steps && { tools: available.map((x) => x.schema) }),
       reasoning_effort: "low",
     });
     const m = res.choices?.[0].message;
@@ -163,14 +53,14 @@ async function chat(ctx: Ctx, messages: any[], scheduled = false) {
     messages.push(m);
     for (const { id, function: f } of m.tool_calls) {
       const args = typeof f.arguments === "string" ? JSON.parse(f.arguments) : f.arguments;
-      tainted ||= f.name === "search" || f.name === "fetch";
-      const locked = f.name === "memory" ? tainted : f.name === "schedule" && (tainted || scheduled);
-      const call = locked ? async () => "search/fetch の後や定期実行中は書き込めない" : run[f.name];
-      const content = await call?.(ctx, String(Object.values(args)[0] ?? "")).catch((error) => {
+      const tool = available.find((x) => x.schema.function.name === f.name);
+      tainted ||= !!tool?.untrusted;
+      const call = tool?.writes && tainted ? async () => "Web の検索・取得の後は書き込めない" : tool?.run;
+      const content = await call?.(ctx, args).catch((error) => {
         console.error(f.name, error);
         return String(error);
       });
-      messages.push({ role: "tool", tool_call_id: id, content: String(content).slice(0, 8_000) });
+      messages.push({ role: "tool", tool_call_id: id, content: String(content).slice(0, 8000) });
     }
   }
 }
@@ -244,18 +134,18 @@ export default {
     const { user_id: bot } = await slack(env, "auth.test", {});
     for (const { name } of keys) {
       const { value, metadata } = await env.KV.getWithMetadata<{ user: string; origin: string }>(name);
-      if (value && metadata && due(value, now)) ctx.waitUntil(reply({ env, channel: name.slice(9), ...metadata }, bot, value));
+      if (value && metadata && t.schedule.due(value, now)) ctx.waitUntil(reply({ env, channel: name.slice(9), ...metadata }, bot, value));
     }
   },
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     if (url.pathname === "/civitai") {
       const channel = url.searchParams.get("channel") ?? "";
-      if (!safeEqual(await sign(env, channel), url.searchParams.get("sig") ?? "")) {
+      if (!safeEqual(await t.image.sign(env, channel), url.searchParams.get("sig") ?? "")) {
         return new Response(null, { status: 401 });
       }
       const { workflowId } = await req.json<any>();
-      if (workflowId) ctx.waitUntil(completed(env, channel, String(workflowId)));
+      if (workflowId) ctx.waitUntil(t.image.completed(env, channel, String(workflowId)));
       return new Response();
     }
     const body = await req.text();

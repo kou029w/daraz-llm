@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: WTFPL
 
-import type { Env } from "./main";
-import { hmac, slack, upload } from "./slack";
+import type { Ctx, Env, Schema } from "../types";
+import { hmac, slack, upload } from "../slack";
 
-export type Ctx = { env: Env; channel: string; user?: string; origin: string };
+export const schema = {
+  type: "function",
+  function: {
+    name: "image",
+    description:
+      "だらずさんの画像を生成して投稿する。外見 (猫耳・尻尾・焦げ茶のぼさぼさ髪) は自動で付く。prompt には場面を英語の Danbooru タグでカンマ区切りで書く: いつ (時間帯・季節・天気)、どこで (場所・背景)、何をしているか (動作・表情・服装・持ち物・構図)。例: night, winter, snowing, kotatsu, sleeping, pajamas, holding mug, from above",
+    parameters: { type: "object", properties: { prompt: { type: "string" } }, required: ["prompt"] },
+  },
+} satisfies Schema;
 
 /** KiwiMix-XL V3 https://civitai.com/models/264709?modelVersionId=1075361 */
-export const image = {
+export const input = {
   model: "urn:air:sdxl:checkpoint:civitai:264709@1075361",
   // だらずさんの外見だけ固定し、場面は LLM が書く
   prompt:
@@ -21,6 +29,11 @@ export const image = {
   clipSkip: 2,
 };
 
+export const usage = `KiwiMix-XL V3 (\`${input.model}\`)
+    ${input.width}x${input.height} ${input.scheduler} ${input.steps}steps CFG${input.cfgScale} ClipSkip${input.clipSkip}
+    固定プロンプト: ${input.prompt}
+    ネガティブ: ${input.negativePrompt}`;
+
 async function civitai(env: Env, path: string, init?: RequestInit) {
   const res = await fetch(`https://orchestration.civitai.com${path}`, {
     ...init,
@@ -33,14 +46,14 @@ async function civitai(env: Env, path: string, init?: RequestInit) {
 /** コールバック URL に付けるチャンネルの署名 */
 export const sign = (env: Env, channel: string) => hmac(env.SLACK_SIGNING_SECRET, `civitai:${channel}`);
 
-/** 画像の生成を依頼して生成パラメータを得る。完成すると Civitai が callback を呼ぶ */
-export async function generate({ env, channel, origin }: Ctx, prompt: string) {
+/** 画像の生成を依頼する。完成すると Civitai が callback を呼ぶ */
+export async function run({ env, channel, origin }: Ctx, { prompt }: { prompt: string }) {
   const callback = new URL("/civitai", origin);
   callback.searchParams.set("channel", channel);
   callback.searchParams.set("sig", await sign(env, channel));
-  const input = {
-    ...image,
-    prompt: [image.prompt, prompt].filter(Boolean).join(", "),
+  const params = {
+    ...input,
+    prompt: [input.prompt, prompt.trim()].filter(Boolean).join(", "),
     seed: Math.floor(Math.random() * 2 ** 32),
     quantity: 1,
   };
@@ -59,12 +72,12 @@ export async function generate({ env, channel, origin }: Ctx, prompt: string) {
       steps: [
         {
           $type: "textToImage",
-          input,
+          input: params,
         },
       ],
     }),
   });
-  return input;
+  return `画像の生成を依頼した。完成したら自動で投稿される。生成パラメータ: ${JSON.stringify(params)}`;
 }
 
 /** Civitai からの完了通知を受けて画像を投稿する */

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: WTFPL
 
-import type { Env } from "./main";
+import type { Env } from "./types";
 
 const enc = new TextEncoder();
 
