@@ -31,11 +31,19 @@ const image = (tag: string, base: string) => {
   }
 };
 
+const entities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', nbsp: " " };
+
+/** <main> があれば本文はその中だけ。メニューで出力の上限を使い切らないように */
+const main = (html: string) => html.match(/<main\b[\s\S]*<\/main>/i)?.[0] ?? html;
+
 const text = (html: string, base: string) =>
-  html
-    .replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ")
+  main(html)
+    .replace(/<(script|style|svg|noscript|header|nav|footer)\b[\s\S]*?<\/\1>/gi, " ")
     .replace(/<img\b[^>]*>/gi, (tag) => image(tag, base))
     .replace(/<[^>]+>/g, " ")
+    .replace(/&(?:#(\d+)|#x([\da-f]+)|(amp|lt|gt|quot|nbsp));/gi, (_, dec, hex, name) =>
+      dec || hex ? String.fromCodePoint(parseInt(dec ?? hex, dec ? 10 : 16)) : entities[name.toLowerCase()],
+    )
     .replace(/\s+/g, " ");
 
 export async function run(_: Ctx, { url }: { url: string }) {
