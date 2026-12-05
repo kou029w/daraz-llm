@@ -212,20 +212,19 @@ async function mention(env: Env, e: any, bot: string, origin: string) {
     return say("にゃーん");
   }
 
-  return reply({ env, channel: e.channel, user: e.user, origin }, bot);
+  return reply({ env, channel: e.channel, user: e.user, origin }, bot, undefined, e.ts);
 }
 
-/** 会話に応答を投稿する。schedule があれば定期実行として指示を足す */
-async function reply(ctx: Ctx, bot: string, schedule?: string) {
+/** 会話に応答を投稿する。schedule があれば定期実行として指示を足す。ts はメンションされたメッセージ */
+async function reply(ctx: Ctx, bot: string, schedule?: string, ts?: string) {
   const { env, channel } = ctx;
-  // 応答までは「入力中…」を出しておき、できたら書き換える
-  let ts: string | undefined;
-  const say = (text: string) =>
-    ts ? slack(env, "chat.update", { channel, ts, text }) : slack(env, "chat.postMessage", { channel, text });
+  const say = (text: string) => slack(env, "chat.postMessage", { channel, text });
+  // 応答までは Slack の「入力中…」表示を出す。出せなくても応答は続ける
+  const status = (status: string) =>
+    ts && slack(env, "assistant.threads.setStatus", { channel_id: channel, thread_ts: ts, status }).catch(console.error);
   try {
-    // 「入力中…」が会話に混ざらないよう、先に履歴を取る
+    await status("入力中…");
     const messages = await history(env, channel, bot);
-    ({ ts } = await slack(env, "chat.postMessage", { channel, text: "入力中…" }));
     if (schedule) messages.push({ role: "user", content: `(定期実行)\n${schedule}` });
     const res = await chat(ctx, messages, !!schedule);
     if (!res) throw new Error("Empty response");
@@ -233,6 +232,8 @@ async function reply(ctx: Ctx, bot: string, schedule?: string) {
   } catch (error) {
     await say(`${error} にゃーん`);
     throw error;
+  } finally {
+    await status("");
   }
 }
 
