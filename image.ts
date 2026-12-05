@@ -3,7 +3,7 @@
 import type { Env } from "./main";
 import { hmac, slack, upload } from "./slack";
 
-export type Ctx = { env: Env; channel: string; origin: string };
+export type Ctx = { env: Env; channel: string; user?: string; origin: string };
 
 /** KiwiMix-XL V3 https://civitai.com/models/264709?modelVersionId=1075361 */
 export const image = {

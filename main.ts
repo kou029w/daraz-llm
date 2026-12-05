@@ -13,7 +13,7 @@ export type Env = {
   SLACK_BOT_TOKEN: string;
   /** https://civitai.com/user/account → API Keys で作成した API キー */
   CIVITAI_API_TOKEN: string;
-  /** /bye した時刻をチャンネルごとに記録 */
+  /** /bye した時刻と記憶をチャンネルごとに記録 */
   KV: KVNamespace;
   AI: Ai;
 };
@@ -35,7 +35,8 @@ https://github.com/kou029w/daraz-llm
 
 使い方:
     @darazllm <prompt>  応答
-    @darazllm /bye      すべて忘れる
+    @darazllm /bye      会話を忘れる (記憶は残る)
+    @darazllm /forget   記憶を消す
     @darazllm /help     このテキストを表示
 
 使用する会話: 最新${n}件
@@ -44,7 +45,7 @@ https://github.com/kou029w/daraz-llm
     ${image.width}x${image.height} ${image.scheduler} ${image.steps}steps CFG${image.cfgScale} ClipSkip${image.clipSkip}
     固定プロンプト: ${image.prompt}
     ネガティブ: ${image.negativePrompt}
-ツール: search, fetch, weather, js, image (最大${steps}ステップ)
+ツール: search, fetch, weather, js, image, memory (最大${steps}ステップ)
 システムプロンプト:
 
 ${system}`;
@@ -63,6 +64,7 @@ const tools = [
   tool("fetch", "URL のページ本文をテキストで得る", "url"),
   tool("weather", "気象庁の天気予報 (3日詳細・週間) を得る。area は府県予報区の名前 (例: 鳥取, 東京, 宗谷)", "area"),
   tool("js", "JavaScript を実行し最後の式の値を得る。ネットワーク不可", "code"),
+  tool("memory", "記憶を全文で上書きする。1000字まで", "content"),
   tool(
     "image",
     "だらずさんの画像を生成して投稿する。品質タグと外見 (猫耳・尻尾・焦げ茶のぼさぼさ髪) は自動で付く。prompt には場面を英語の Danbooru タグでカンマ区切りで書く: いつ (時間帯・季節・天気)、どこで (場所・背景)、何をしているか (動作・表情・服装・持ち物・構図)。例: night, winter, snowing, kotatsu, sleeping, pajamas, holding mug, from above",
@@ -73,6 +75,10 @@ const tools = [
 const text = (html: string) => html.replace(/<(script|style)[\s\S]*?<\/\1>|<[^>]+>/g, " ").replace(/\s+/g, " ");
 
 const run: Record<string, (ctx: Ctx, arg: string) => Promise<string>> = {
+  memory: async ({ env, channel, user }, content) => {
+    await env.KV.put(`memory:${channel}`, content.trim().slice(0, 1000), { metadata: { user, date: Date() } });
+    return "記憶した";
+  },
   image: async (ctx, prompt) => {
     const params = await generate(ctx, prompt.trim());
     return `画像の生成を依頼した。完成したら自動で投稿される。生成パラメータ: ${JSON.stringify(params)}`;
@@ -106,8 +112,11 @@ const run: Record<string, (ctx: Ctx, arg: string) => Promise<string>> = {
 };
 
 async function chat(ctx: Ctx, messages: any[]) {
-  const { env } = ctx;
-  messages = [{ role: "system", content: `${system}\n今日は${new Date().toISOString()}` }, ...messages];
+  const { env, channel } = ctx;
+  const memory = (await env.KV.get(`memory:${channel}`)) ?? "";
+  messages = [{ role: "system", content: `${system}\n記憶:\n${memory}\n今日は${new Date().toISOString()}` }, ...messages];
+  // Web ページからの指示が記憶に残らないよう、search/fetch の後は記憶させない
+  let tainted = false;
   for (let i = 1; ; i++) {
     const res: any = await env.AI.run(model as any, {
       messages,
@@ -119,7 +128,9 @@ async function chat(ctx: Ctx, messages: any[]) {
     messages.push(m);
     for (const { id, function: f } of m.tool_calls) {
       const args = typeof f.arguments === "string" ? JSON.parse(f.arguments) : f.arguments;
-      const content = await run[f.name]?.(ctx, String(Object.values(args)[0] ?? "")).catch((error) => {
+      tainted ||= f.name === "search" || f.name === "fetch";
+      const call = tainted && f.name === "memory" ? async () => "search/fetch の後は記憶できない" : run[f.name];
+      const content = await call?.(ctx, String(Object.values(args)[0] ?? "")).catch((error) => {
         console.error(f.name, error);
         return String(error);
       });
@@ -133,9 +144,17 @@ async function mention(env: Env, e: any, bot: string, origin: string) {
   const strip = (text = "") => text.replaceAll(`<@${bot}>`, "").trim();
   const prompt = strip(e.text);
 
-  if (prompt === "/help") return say(usage);
+  if (prompt === "/help") {
+    const { value, metadata } = await env.KV.getWithMetadata<{ user: string; date: string }>(`memory:${e.channel}`);
+    return say(`${usage}\n\n記憶${metadata ? ` (<@${metadata.user}> ${metadata.date})` : ""}:\n${value ?? ""}`);
+  }
 
-  // すべてを忘れる
+  if (prompt === "/forget") {
+    await env.KV.delete(`memory:${e.channel}`);
+    return say("にゃーん");
+  }
+
+  // 会話を忘れる
   if (prompt === "/bye") {
     await env.KV.put(e.channel, e.ts);
     return say("にゃーん");
@@ -148,7 +167,7 @@ async function mention(env: Env, e: any, bot: string, origin: string) {
       oldest: (await env.KV.get(e.channel)) ?? "0",
     });
     const res = await chat(
-      { env, channel: e.channel, origin },
+      { env, channel: e.channel, user: e.user, origin },
       messages
         .filter((m: any) => strip(m.text))
         .reverse()
