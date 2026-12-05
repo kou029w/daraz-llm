@@ -42,7 +42,7 @@ https://github.com/kou029w/daraz-llm
 モデル: ${model}
 画像: KiwiMix-XL V3 (${image.model})
     ${image.width}x${image.height} ${image.scheduler} ${image.steps}steps CFG${image.cfgScale} ClipSkip${image.clipSkip}
-    固定プロンプト: ${image.prompt}
+    ベースプロンプト: ${image.prompt}
     ネガティブ: ${image.negativePrompt}
 ツール: search, fetch, js, image (最大${steps}ステップ)
 システムプロンプト:
@@ -64,7 +64,7 @@ const tools = [
   tool("js", "JavaScript を実行し最後の式の値を得る。ネットワーク不可", "code"),
   tool(
     "image",
-    "画像を生成して投稿する。prompt には絵の内容を英語の Danbooru タグでカンマ区切りで書く。品質タグは自動で付く。だらずさん自身を描くなら外見は 1girl, solo, cat ears, cat tail, dark brown hair, sleepy smile, messy hair, oversized shirt を基本にする",
+    `画像を生成して投稿する。prompt にはプロンプト全体を英語の Danbooru タグでカンマ区切りで書く。ベースは「${image.prompt}」で、品質タグも含めて自由に足し引きしてよい。空ならベースのまま`,
     "prompt",
   ),
 ];
