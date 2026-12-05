@@ -215,11 +215,10 @@ async function mention(env: Env, e: any, bot: string, origin: string) {
   return reply({ env, channel: e.channel, user: e.user, origin }, bot, undefined, e.ts);
 }
 
-/** 会話に応答を投稿する。schedule があれば定期実行として指示を足す。ts はメンションされたメッセージ */
+/** 会話に応答を投稿する。schedule があれば定期実行として指示を足す */
 async function reply(ctx: Ctx, bot: string, schedule?: string, ts?: string) {
   const { env, channel } = ctx;
   const say = (text: string) => slack(env, "chat.postMessage", { channel, text });
-  // 応答までは Slack の「入力中…」表示を出す。出せなくても応答は続ける
   const status = (status: string) =>
     ts && slack(env, "assistant.threads.setStatus", { channel_id: channel, thread_ts: ts, status }).catch(console.error);
   try {
@@ -265,7 +264,6 @@ export default {
     }
     const { type, challenge, event, authorizations } = JSON.parse(body);
     if (type === "url_verification") return new Response(challenge);
-    // 画像などを添付したメッセージは subtype が file_share になる
     const dm = event?.channel_type === "im" && (!event.subtype || event.subtype === "file_share") && !event.bot_id;
     // 応答に時間がかかると Slack が再送するので無視
     if ((event?.type === "app_mention" || dm) && !req.headers.has("x-slack-retry-num")) {
