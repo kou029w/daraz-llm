@@ -10,7 +10,11 @@ export type Env = {
   /** /bye した時刻・記憶・定期実行をチャンネルごとに記録 */
   KV: KVNamespace;
   AI: Ai;
+  /** Slack のイベントを受けて応答する。waitUntil の 30 秒制限を避ける */
+  QUEUE: Queue<Job>;
 };
+
+export type Job = { event: any; bot: string; origin: string };
 
 export type Ctx = { env: Env; channel: string; user?: string; origin: string };
 
