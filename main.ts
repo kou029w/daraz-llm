@@ -2,7 +2,7 @@
 
 import { safeEqual, slack, verify } from "./slack";
 import * as t from "./tools";
-import type { Ctx, Env, Tool } from "./types";
+import type { Ctx, Env, Job, Tool } from "./types";
 
 const system = `\
 あなたは「だらずさん」です。
@@ -67,20 +67,49 @@ async function chat(ctx: Ctx, messages: any[], scheduled = false) {
 
 const strip = (bot: string, text = "") => text.replaceAll(`<@${bot}>`, "").trim();
 
-/** /bye 以降の最新 n 件の会話 */
-async function history(env: Env, channel: string, bot: string) {
-  const { messages } = await slack(env, "conversations.history", {
+const images = (files: any[] = []) => files.filter((f) => f.mimetype?.startsWith("image/")).slice(0, 4);
+
+/** Slack の画像を data URL にする。files:read スコープが要る */
+async function dataUrl(env: Env, f: any) {
+  if (f.file_access === "check_file_info") throw new Error("画像を読むには files:read スコープが要る");
+  const url = f.thumb_1024 ?? f.thumb_960 ?? f.thumb_720 ?? f.thumb_480 ?? f.url_private;
+  const res = await fetch(url, { headers: { authorization: `Bearer ${env.SLACK_BOT_TOKEN}` } });
+  const type = res.headers.get("content-type") ?? "";
+  // 権限がないとログイン画面の HTML が返る
+  if (!res.ok || !type.startsWith("image/")) throw new Error(`画像を取得できない (${res.status} ${type})`);
+  return `data:${type};base64,${new Uint8Array(await res.arrayBuffer()).toBase64()}`;
+}
+
+/** 本文に画像を添える。画像は ts のメッセージのものだけ送り、他は名前だけ書く */
+async function content(env: Env, bot: string, m: any, ts?: string) {
+  const text = strip(bot, m.text);
+  const files = images(m.files);
+  if (!files.length) return text;
+  if (m.ts !== ts) return [text, ...files.map((f) => `(画像: ${f.name ?? ""})`)].filter(Boolean).join("\n");
+  const urls = await Promise.all(files.map((f) => dataUrl(env, f)));
+  return [
+    ...(text ? [{ type: "text", text }] : []),
+    ...urls.map((url) => ({ type: "image_url", image_url: { url } })),
+  ];
+}
+
+/** /bye 以降の最新 n 件の会話。trigger は応答するメッセージ (スレッド内なら履歴にないので足す) */
+async function history(env: Env, channel: string, bot: string, trigger?: any) {
+  const res = await slack(env, "conversations.history", {
     channel,
     limit: n,
     oldest: (await env.KV.get(channel)) ?? "0",
   });
-  return messages
-    .filter((m: any) => strip(bot, m.text))
-    .reverse()
-    .map((m: any) => ({
-      role: m.user === bot ? ("assistant" as const) : ("user" as const),
-      content: strip(bot, m.text),
-    }));
+  const messages: any[] = res.messages.reverse();
+  if (trigger && !messages.some((m) => m.ts === trigger.ts)) messages.push(trigger);
+  return Promise.all(
+    messages
+      .filter((m) => strip(bot, m.text) || images(m.files).length)
+      .map(async (m) => ({
+        role: m.user === bot ? ("assistant" as const) : ("user" as const),
+        content: await content(env, bot, m, trigger?.ts),
+      })),
+  );
 }
 
 async function mention(env: Env, e: any, bot: string, origin: string) {
@@ -102,18 +131,20 @@ async function mention(env: Env, e: any, bot: string, origin: string) {
     return say("にゃーん");
   }
 
-  return reply({ env, channel: e.channel, user: e.user, origin }, bot, undefined, e.ts);
+  return reply({ env, channel: e.channel, user: e.user, origin }, bot, undefined, e);
 }
 
-/** 会話に応答を投稿する。schedule があれば定期実行として指示を足す */
-async function reply(ctx: Ctx, bot: string, schedule?: string, ts?: string) {
+/** 会話に応答を投稿する。schedule があれば定期実行として指示を足す。trigger は応答するメッセージ */
+async function reply(ctx: Ctx, bot: string, schedule?: string, trigger?: any) {
   const { env, channel } = ctx;
   const say = (text: string) => slack(env, "chat.postMessage", { channel, text });
+  // 応答はスレッドの外に出すので Slack は表示を自動で消さない。必ず空文字で消す
+  const thread_ts = trigger?.thread_ts ?? trigger?.ts;
   const status = (status: string) =>
-    ts && slack(env, "assistant.threads.setStatus", { channel_id: channel, thread_ts: ts, status }).catch(console.error);
+    thread_ts && slack(env, "assistant.threads.setStatus", { channel_id: channel, thread_ts, status }).catch(console.error);
   try {
     await status("入力中…");
-    const messages = await history(env, channel, bot);
+    const messages = await history(env, channel, bot, trigger);
     if (schedule) messages.push({ role: "user", content: `(定期実行)\n${schedule}` });
     const res = await chat(ctx, messages, !!schedule);
     if (!res) throw new Error("Empty response");
@@ -156,9 +187,15 @@ export default {
     if (type === "url_verification") return new Response(challenge);
     const dm = event?.channel_type === "im" && (!event.subtype || event.subtype === "file_share") && !event.bot_id;
     // 応答に時間がかかると Slack が再送するので無視
+    // waitUntil は応答後 30 秒で打ち切られ、入力中表示も消せなくなるので Queue で処理する
     if ((event?.type === "app_mention" || dm) && !req.headers.has("x-slack-retry-num")) {
-      ctx.waitUntil(mention(env, event, authorizations[0].user_id, url.origin));
+      await env.QUEUE.send({ event, bot: authorizations[0].user_id, origin: url.origin });
     }
     return new Response();
   },
-} satisfies ExportedHandler<Env>;
+  async queue(batch, env) {
+    for (const { body } of batch.messages) {
+      await mention(env, body.event, body.bot, body.origin).catch(console.error);
+    }
+  },
+} satisfies ExportedHandler<Env, Job>;
