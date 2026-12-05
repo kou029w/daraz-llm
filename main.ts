@@ -8,6 +8,8 @@ type Env = {
   /** /bye した時刻をチャンネルごとに記録 */
   KV: KVNamespace;
   AI: Ai;
+  /** js ツールの実行環境 */
+  LOADER: WorkerLoader;
 };
 
 const system = `\
@@ -16,10 +18,12 @@ const system = `\
 趣味はさんぽとねんね。
 語尾はすべて「にゃん」で、句読点の代わりに改行を好む。
 前提に疑問を投げかけ、考えを批判し、意見の相違を避けず、理性と証拠に基づき判断する。
-3行以内で回答する。`;
+3行以内で回答する。
+必要ならツールで検索・取得・計算してから答える。`;
 
 const n = 10;
-const model = "@cf/openai/gpt-oss-120b";
+const steps = 5;
+const model = "@cf/qwen/qwen3.8-27b";
 const usage = `\
 https://github.com/kou029w/daraz-llm
 
@@ -30,6 +34,7 @@ https://github.com/kou029w/daraz-llm
 
 使用する会話: 最新${n}件
 モデル: ${model}
+ツール: search, fetch, js (最大${steps}ステップ)
 システムプロンプト:
 
 ${system}`;
@@ -62,11 +67,60 @@ async function slack(env: Env, method: string, params: Record<string, string>) {
   return json;
 }
 
-async function chat(env: Env, messages: Array<{ role: "user" | "assistant"; content: string }>) {
-  const res: any = await env.AI.run(model, {
-    messages: [{ role: "system" as const, content: system }, ...messages],
-  });
-  return res.choices[0].message.content as string | null;
+const tool = (name: string, description: string, arg: string) => ({
+  type: "function",
+  function: {
+    name,
+    description,
+    parameters: { type: "object", properties: { [arg]: { type: "string" } }, required: [arg] },
+  },
+});
+
+const tools = [
+  tool("search", "Web を検索して URL とタイトルの一覧を得る", "query"),
+  tool("fetch", "URL のページ本文をテキストで得る", "url"),
+  tool("js", "JavaScript の関数本体を実行し、return した値と console.log の出力を得る。ネットワーク不可", "code"),
+];
+
+const text = (html: string) =>
+  html.replace(/<(script|style)[\s\S]*?<\/\1>|<[^>]+>/g, " ").replace(/\s+/g, " ");
+
+const run: Record<string, (env: Env, arg: string) => Promise<string>> = {
+  search: async (env, query) =>
+    (await env.AI.websearch({ gatewayId: "default", query, limit: 5 })).text(),
+  fetch: async (_, url) => text(await (await fetch(url, { signal: AbortSignal.timeout(5_000) })).text()),
+  js: async (env, code) => {
+    const js = `const out = [];
+console.log = (...a) => out.push(a.map(String).join(" "));
+export default { async fetch() { return Response.json({ return: await (async () => { ${code}\n })(), out }) } }`;
+    const w = env.LOADER.load({
+      compatibilityDate: "2026-12-01",
+      mainModule: "m.js",
+      modules: { "m.js": js },
+      globalOutbound: null,
+      limits: { cpuMs: 100 },
+    });
+    return (await w.getEntrypoint().fetch("http://js/", { signal: AbortSignal.timeout(5_000) })).text();
+  },
+};
+
+async function chat(env: Env, messages: any[]) {
+  messages = [{ role: "system", content: `${system}\n今日は${new Date().toISOString()}` }, ...messages];
+  for (let i = 1; ; i++) {
+    const res: any = await env.AI.run(model as any, {
+      messages,
+      ...(i < steps && { tools }),
+      reasoning_effort: "low",
+    });
+    const m = res.choices?.[0].message;
+    if (!m?.tool_calls?.length || i >= steps) return (m?.content ?? res.output_text) as string | null;
+    messages.push(m);
+    for (const { id, function: f } of m.tool_calls) {
+      const args = typeof f.arguments === "string" ? JSON.parse(f.arguments) : f.arguments;
+      const content = await run[f.name]?.(env, Object.values(args)[0] as string).catch(String);
+      messages.push({ role: "tool", tool_call_id: id, content: String(content).slice(0, 8_000) });
+    }
+  }
 }
 
 async function mention(env: Env, e: any, bot: string) {
