@@ -8,9 +8,8 @@ export type Ctx = { env: Env; channel: string; origin: string };
 /** KiwiMix-XL V3 https://civitai.com/models/264709?modelVersionId=1075361 */
 export const image = {
   model: "urn:air:sdxl:checkpoint:civitai:264709@1075361",
-  // NoobAI-XL 系は品質タグが前提
-  prompt:
-    "masterpiece, best quality, amazing quality, very aesthetic, absurdres, newest, 1girl, solo, cat ears, cat tail, dark brown hair, sleepy smile, messy hair, oversized shirt, upper body, cute",
+  // NoobAI-XL 系は品質タグが前提。内容は LLM が書く
+  prompt: "masterpiece, best quality, amazing quality, very aesthetic, absurdres, newest",
   negativePrompt:
     "worst quality, low quality, lowres, blurry, jpeg artifacts, bad anatomy, bad hands, text, watermark, signature, multiple tails, two tails",
   scheduler: "eulerA",
