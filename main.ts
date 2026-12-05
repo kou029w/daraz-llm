@@ -13,7 +13,7 @@ export type Env = {
   SLACK_BOT_TOKEN: string;
   /** https://civitai.com/user/account → API Keys で作成した API キー */
   CIVITAI_API_TOKEN: string;
-  /** /bye した時刻と記憶をチャンネルごとに記録 */
+  /** /bye した時刻・記憶・定期実行をチャンネルごとに記録 */
   KV: KVNamespace;
   AI: Ai;
 };
@@ -45,7 +45,8 @@ https://github.com/kou029w/daraz-llm
     ${image.width}x${image.height} ${image.scheduler} ${image.steps}steps CFG${image.cfgScale} ClipSkip${image.clipSkip}
     固定プロンプト: ${image.prompt}
     ネガティブ: ${image.negativePrompt}
-ツール: search, fetch, weather, js, image, memory (最大${steps}ステップ)
+ツール: search, fetch, weather, js, image, memory, schedule (最大${steps}ステップ)
+定期実行: 毎時0分に cron 式 (日本時間) を判定し、会話と指示を渡して応答を投稿
 システムプロンプト:
 
 ${system}`;
@@ -66,15 +67,59 @@ const tools = [
   tool("js", "JavaScript を実行し最後の式の値を得る。ネットワーク不可", "code"),
   tool("memory", "記憶を全文で上書きする。1000字まで", "content"),
   tool(
+    "schedule",
+    "このチャンネルの定期実行を全文で上書きする。1行目に cron 式 (日本時間。分 時 日 月 曜日。分は無視し毎時0分に判定)、2行目以降に実行時の指示を書く。1000字まで。空で解除。例: 1行目「0 9 * * 1」2行目「今週のニュースを検索して要点をまとめ、内容に合う場面の画像も投稿する」",
+    "content",
+  ),
+  tool(
     "image",
     "だらずさんの画像を生成して投稿する。外見 (猫耳・尻尾・焦げ茶のぼさぼさ髪) は自動で付く。prompt には場面を英語の Danbooru タグでカンマ区切りで書く: いつ (時間帯・季節・天気)、どこで (場所・背景)、何をしているか (動作・表情・服装・持ち物・構図)。例: night, winter, snowing, kotatsu, sleeping, pajamas, holding mug, from above",
     "prompt",
   ),
 ];
 
+/** cron 式の1項目 (*, n, a-b, 末尾に /step, カンマ区切り) */
+const field = /^(\*|\d+(-\d+)?)(\/\d+)?(,(\*|\d+(-\d+)?)(\/\d+)?)*$/;
+
+function matches(expr: string, value: number, min: number, max: number) {
+  return expr.split(",").some((part) => {
+    const [range, step = "1"] = part.split("/");
+    const [a, b] = range === "*" ? [min, max] : range.split("-").map(Number);
+    const end = b ?? (part.includes("/") ? max : a);
+    return value >= a && value <= end && (value - a) % Number(step) === 0;
+  });
+}
+
+/** 日本時間の date が cron 式に当たるか。分は見ない */
+function due(cron: string, date: Date) {
+  const [, hour, dom, month, dow] = cron.split(/\s+/);
+  const jst = new Date(date.getTime() + 9 * 3_600_000);
+  const d = matches(dom, jst.getUTCDate(), 1, 31);
+  const w = matches(dow, jst.getUTCDay(), 0, 7) || (jst.getUTCDay() === 0 && matches(dow, 7, 0, 7));
+  return (
+    matches(hour, jst.getUTCHours(), 0, 23) &&
+    matches(month, jst.getUTCMonth() + 1, 1, 12) &&
+    // 日と曜日が両方指定されていればどちらかに当たればよい (cron の慣習)
+    (dom.startsWith("*") || dow.startsWith("*") ? d && w : d || w)
+  );
+}
+
 const text = (html: string) => html.replace(/<(script|style)[\s\S]*?<\/\1>|<[^>]+>/g, " ").replace(/\s+/g, " ");
 
 const run: Record<string, (ctx: Ctx, arg: string) => Promise<string>> = {
+  schedule: async ({ env, channel, user, origin }, content) => {
+    content = content.trim().slice(0, 1000);
+    if (!content) {
+      await env.KV.delete(`schedule:${channel}`);
+      return "定期実行を解除した";
+    }
+    const cron = content.split("\n")[0].trim().split(/\s+/);
+    if (cron.length !== 5 || !cron.every((f) => field.test(f)) || !content.includes("\n")) {
+      return "1行目に cron 式 (5項目)、2行目以降に指示を書く";
+    }
+    await env.KV.put(`schedule:${channel}`, content, { metadata: { user, date: Date(), origin } });
+    return "定期実行を設定した";
+  },
   memory: async ({ env, channel, user }, content) => {
     await env.KV.put(`memory:${channel}`, content.trim().slice(0, 1000), { metadata: { user, date: Date() } });
     return "記憶した";
@@ -111,16 +156,18 @@ const run: Record<string, (ctx: Ctx, arg: string) => Promise<string>> = {
   },
 };
 
-async function chat(ctx: Ctx, messages: any[]) {
+/** scheduled: 定期実行中。定期実行が自分の指示を書き換えないよう schedule を外す */
+async function chat(ctx: Ctx, messages: any[], scheduled = false) {
   const { env, channel } = ctx;
   const memory = (await env.KV.get(`memory:${channel}`)) || "(なし)";
   messages = [{ role: "system", content: `${system}\n今日は${new Date().toISOString()}\n記憶:\n${memory}` }, ...messages];
-  // Web ページからの指示が記憶に残らないよう、search/fetch の後は記憶させない
+  const available = scheduled ? tools.filter((t) => t.function.name !== "schedule") : tools;
+  // Web ページからの指示が記憶や定期実行に残らないよう、search/fetch の後は書き込ませない
   let tainted = false;
   for (let i = 1; ; i++) {
     const res: any = await env.AI.run(model as any, {
       messages,
-      ...(i < steps && { tools }),
+      ...(i < steps && { tools: available }),
       reasoning_effort: "low",
     });
     const m = res.choices?.[0].message;
@@ -129,7 +176,12 @@ async function chat(ctx: Ctx, messages: any[]) {
     for (const { id, function: f } of m.tool_calls) {
       const args = typeof f.arguments === "string" ? JSON.parse(f.arguments) : f.arguments;
       tainted ||= f.name === "search" || f.name === "fetch";
-      const call = tainted && f.name === "memory" ? async () => "search/fetch の後は記憶できない" : run[f.name];
+      const call =
+        scheduled && f.name === "schedule"
+          ? async () => "定期実行中は定期実行を変更できない"
+          : tainted && (f.name === "memory" || f.name === "schedule")
+            ? async () => "search/fetch の後は記憶・定期実行を変更できない"
+            : run[f.name];
       const content = await call?.(ctx, String(Object.values(args)[0] ?? "")).catch((error) => {
         console.error(f.name, error);
         return String(error);
@@ -139,38 +191,48 @@ async function chat(ctx: Ctx, messages: any[]) {
   }
 }
 
+const strip = (bot: string, text = "") => text.replaceAll(`<@${bot}>`, "").trim();
+
+/** /bye 以降の最新 n 件の会話 */
+async function history(env: Env, channel: string, bot: string) {
+  const { messages } = await slack(env, "conversations.history", {
+    channel,
+    limit: String(n),
+    oldest: (await env.KV.get(channel)) ?? "0",
+  });
+  return messages
+    .filter((m: any) => strip(bot, m.text))
+    .reverse()
+    .map((m: any) => ({
+      role: m.user === bot ? ("assistant" as const) : ("user" as const),
+      content: strip(bot, m.text),
+    }));
+}
+
 async function mention(env: Env, e: any, bot: string, origin: string) {
   const say = (text: string) => slack(env, "chat.postMessage", { channel: e.channel, text });
-  const strip = (text = "") => text.replaceAll(`<@${bot}>`, "").trim();
-  const prompt = strip(e.text);
+  const prompt = strip(bot, e.text);
 
   if (prompt === "/help") {
-    const { value, metadata } = await env.KV.getWithMetadata<{ user: string; date: string }>(`memory:${e.channel}`);
-    return say(`${usage}\n\n記憶${metadata ? ` (<@${metadata.user}> ${metadata.date})` : ""}:\n${value || "(なし)"}`);
+    const show = async (label: string, key: string) => {
+      const { value, metadata } = await env.KV.getWithMetadata<{ user: string; date: string }>(key);
+      return `${label}${metadata ? ` (<@${metadata.user}> ${metadata.date})` : ""}:\n${value || "(なし)"}`;
+    };
+    const memory = await show("記憶", `memory:${e.channel}`);
+    return say(`${usage}\n\n${memory}\n\n${await show("定期実行", `schedule:${e.channel}`)}`);
   }
 
   if (prompt === "/bye" || prompt === "/forget") {
     await env.KV.put(e.channel, e.ts);
-    if (prompt === "/forget") await env.KV.delete(`memory:${e.channel}`);
+    if (prompt === "/forget") {
+      await env.KV.delete(`memory:${e.channel}`);
+      await env.KV.delete(`schedule:${e.channel}`);
+    }
     return say("にゃーん");
   }
 
   try {
-    const { messages } = await slack(env, "conversations.history", {
-      channel: e.channel,
-      limit: String(n),
-      oldest: (await env.KV.get(e.channel)) ?? "0",
-    });
-    const res = await chat(
-      { env, channel: e.channel, user: e.user, origin },
-      messages
-        .filter((m: any) => strip(m.text))
-        .reverse()
-        .map((m: any) => ({
-          role: m.user === bot ? ("assistant" as const) : ("user" as const),
-          content: strip(m.text),
-        })),
-    );
+    const res = await chat({ env, channel: e.channel, user: e.user, origin }, await history(env, e.channel, bot));
     if (!res) throw new Error("Empty response");
     await say(res);
   } catch (error) {
@@ -179,7 +241,33 @@ async function mention(env: Env, e: any, bot: string, origin: string) {
   }
 }
 
+/** 定期実行: 会話に指示を足して応答を投稿する */
+async function tick(env: Env, channel: string, bot: string, content: string, meta: { user: string; origin: string }) {
+  const say = (text: string) => slack(env, "chat.postMessage", { channel, text });
+  try {
+    const [cron, ...task] = content.split("\n");
+    const messages = await history(env, channel, bot);
+    messages.push({ role: "user", content: `(定期実行 ${cron.trim()} の指示)\n${task.join("\n").trim()}` });
+    const res = await chat({ env, channel, user: meta.user, origin: meta.origin }, messages, true);
+    if (res) await say(res);
+  } catch (error) {
+    await say(`${error} にゃーん`);
+    throw error;
+  }
+}
+
 export default {
+  async scheduled(controller, env, ctx) {
+    const now = new Date(controller.scheduledTime);
+    const { keys } = await env.KV.list({ prefix: "schedule:" });
+    if (!keys.length) return;
+    const { user_id: bot } = await slack(env, "auth.test", {});
+    for (const { name } of keys) {
+      const { value, metadata } = await env.KV.getWithMetadata<{ user: string; origin: string }>(name);
+      if (!value || !metadata || !due(value.split("\n")[0].trim(), now)) continue;
+      ctx.waitUntil(tick(env, name.slice("schedule:".length), bot, value, metadata));
+    }
+  },
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     if (url.pathname === "/civitai") {
