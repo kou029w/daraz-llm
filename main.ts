@@ -258,7 +258,8 @@ export default {
     }
     const { type, challenge, event, authorizations } = JSON.parse(body);
     if (type === "url_verification") return new Response(challenge);
-    const dm = event?.channel_type === "im" && !event.subtype && !event.bot_id;
+    // 画像などを添付したメッセージは subtype が file_share になる
+    const dm = event?.channel_type === "im" && (!event.subtype || event.subtype === "file_share") && !event.bot_id;
     // 応答に時間がかかると Slack が再送するので無視
     if ((event?.type === "app_mention" || dm) && !req.headers.has("x-slack-retry-num")) {
       ctx.waitUntil(mention(env, event, authorizations[0].user_id, url.origin));
