@@ -217,9 +217,15 @@ async function mention(env: Env, e: any, bot: string, origin: string) {
 
 /** 会話に応答を投稿する。schedule があれば定期実行として指示を足す */
 async function reply(ctx: Ctx, bot: string, schedule?: string) {
-  const say = (text: string) => slack(ctx.env, "chat.postMessage", { channel: ctx.channel, text });
+  const { env, channel } = ctx;
+  // 応答までは「入力中…」を出しておき、できたら書き換える
+  let ts: string | undefined;
+  const say = (text: string) =>
+    ts ? slack(env, "chat.update", { channel, ts, text }) : slack(env, "chat.postMessage", { channel, text });
   try {
-    const messages = await history(ctx.env, ctx.channel, bot);
+    // 「入力中…」が会話に混ざらないよう、先に履歴を取る
+    const messages = await history(env, channel, bot);
+    ({ ts } = await slack(env, "chat.postMessage", { channel, text: "入力中…" }));
     if (schedule) messages.push({ role: "user", content: `(定期実行)\n${schedule}` });
     const res = await chat(ctx, messages, !!schedule);
     if (!res) throw new Error("Empty response");
