@@ -44,7 +44,7 @@ https://github.com/kou029w/daraz-llm
     ${image.width}x${image.height} ${image.scheduler} ${image.steps}steps CFG${image.cfgScale} ClipSkip${image.clipSkip}
     固定プロンプト: ${image.prompt}
     ネガティブ: ${image.negativePrompt}
-ツール: search, fetch, js, image (最大${steps}ステップ)
+ツール: search, fetch, weather, js, image (最大${steps}ステップ)
 システムプロンプト:
 
 ${system}`;
@@ -61,6 +61,7 @@ const tool = (name: string, description: string, arg: string) => ({
 const tools = [
   tool("search", "Web を検索して URL とタイトルの一覧を得る", "query"),
   tool("fetch", "URL のページ本文をテキストで得る", "url"),
+  tool("weather", "気象庁の天気予報 (3日詳細・週間) を得る。area は府県予報区の名前 (例: 鳥取, 東京, 宗谷)", "area"),
   tool("js", "JavaScript を実行し最後の式の値を得る。ネットワーク不可", "code"),
   tool(
     "image",
@@ -78,6 +79,14 @@ const run: Record<string, (ctx: Ctx, arg: string) => Promise<string>> = {
   },
   search: async ({ env }, query) => (await env.AI.websearch({ gatewayId: "default", query, limit: 5 })).text(),
   fetch: async (_, url) => text(await (await fetch(url, { signal: AbortSignal.timeout(5_000) })).text()),
+  weather: async (_, area) => {
+    const get = async (path: string) =>
+      (await fetch(`https://www.jma.go.jp/bosai/${path}.json`, { signal: AbortSignal.timeout(5_000) })).json<any>();
+    const { offices } = await get("common/const/area");
+    const code = Object.keys(offices).find((k) => offices[k].name.includes(area.trim()));
+    if (!code) return `該当なし。府県予報区: ${Object.values<any>(offices).map((o) => o.name).join(" ")}`;
+    return JSON.stringify(await get(`forecast/data/forecast/${code}`), (k, v) => (k === "weatherCodes" ? undefined : v));
+  },
   js: async (_, code) => {
     let i = 0;
     const qjs = await newQuickJSWASMModuleFromVariant(newVariant(variant, { wasmModule }));
