@@ -15,6 +15,8 @@ const system = `\
 
 const n = 10;
 const steps = 5;
+const maxImages = 4;
+const maxImageSize = 5 * 1024 * 1024;
 const model = "@cf/qwen/qwen3.8-27b";
 const usage = `\
 https://github.com/kou029w/daraz-llm
@@ -28,7 +30,7 @@ https://github.com/kou029w/daraz-llm
 使用する会話: 最新${n}件
 モデル: ${model}
 画像: ${t.image.usage}
-画像の入力: 応答するメッセージの添付画像と本文の画像 URL (最大4枚、各5MBまで)
+画像の入力: 応答するメッセージの添付画像と本文の画像 URL (最大${maxImages}枚、各${maxImageSize / 1024 / 1024}MBまで)
 ツール: ${Object.values(t).map((x) => x.schema.function.name).join(", ")} (最大${steps}ステップ)
 定期実行: 毎時0分に cron 式 (日本時間) を判定し、会話と指示を渡して応答を投稿
 システムプロンプト:
@@ -68,7 +70,7 @@ async function chat(ctx: Ctx, messages: any[], scheduled = false) {
 
 const strip = (bot: string, text = "") => text.replaceAll(`<@${bot}>`, "").trim();
 
-const images = (files: any[] = []) => files.filter((f) => f.mimetype?.startsWith("image/")).slice(0, 4);
+const images = (files: any[] = []) => files.filter((f) => f.mimetype?.startsWith("image/")).slice(0, maxImages);
 
 /** Slack の画像を data URL にする。files:read スコープが要る */
 async function dataUrl(env: Env, f: any) {
@@ -81,8 +83,6 @@ async function dataUrl(env: Env, f: any) {
   return `data:${type};base64,${new Uint8Array(await res.arrayBuffer()).toBase64()}`;
 }
 
-const MAX_IMAGE = 5 * 1024 * 1024;
-
 /** 本文中の URL。Slack は <https://...|表示> の形で送り、& を &amp; にする */
 const links = (text: string) =>
   [...text.matchAll(/<(https?:\/\/[^|>]+)(?:\|[^>]*)?>/g)].map((x) => x[1].replaceAll("&amp;", "&"));
@@ -91,12 +91,12 @@ const links = (text: string) =>
 async function linkedImage(url: string) {
   const res = await fetch(url).catch(() => undefined);
   const type = res?.headers.get("content-type")?.split(";")[0] ?? "";
-  if (!res?.ok || !type.startsWith("image/") || Number(res.headers.get("content-length")) > MAX_IMAGE) {
+  if (!res?.ok || !type.startsWith("image/") || Number(res.headers.get("content-length")) > maxImageSize) {
     await res?.body?.cancel();
     return;
   }
   const data = new Uint8Array(await res.arrayBuffer());
-  if (data.byteLength > MAX_IMAGE) return;
+  if (data.byteLength > maxImageSize) return;
   return `data:${type};base64,${data.toBase64()}`;
 }
 
@@ -109,8 +109,8 @@ async function content(env: Env, bot: string, m: any, ts?: string) {
     return [text, ...files.map((f) => `(画像: ${f.name ?? ""})`)].filter(Boolean).join("\n");
   }
   const attached = await Promise.all(files.map((f) => dataUrl(env, f)));
-  const linked = await Promise.all(links(text).slice(0, 4).map(linkedImage));
-  const urls = [...attached, ...linked.filter((x) => x !== undefined)].slice(0, 4);
+  const linked = await Promise.all(links(text).slice(0, maxImages).map(linkedImage));
+  const urls = [...attached, ...linked.filter((x) => x !== undefined)].slice(0, maxImages);
   if (!urls.length) return text;
   return [
     ...(text ? [{ type: "text", text }] : []),
