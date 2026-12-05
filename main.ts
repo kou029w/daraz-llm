@@ -113,8 +113,8 @@ const run: Record<string, (ctx: Ctx, arg: string) => Promise<string>> = {
 
 async function chat(ctx: Ctx, messages: any[]) {
   const { env, channel } = ctx;
-  const memory = (await env.KV.get(`memory:${channel}`)) ?? "";
-  messages = [{ role: "system", content: `${system}\n記憶:\n${memory}\n今日は${new Date().toISOString()}` }, ...messages];
+  const memory = (await env.KV.get(`memory:${channel}`)) || "(なし)";
+  messages = [{ role: "system", content: `${system}\n今日は${new Date().toISOString()}\n記憶:\n${memory}` }, ...messages];
   // Web ページからの指示が記憶に残らないよう、search/fetch の後は記憶させない
   let tainted = false;
   for (let i = 1; ; i++) {
@@ -146,7 +146,7 @@ async function mention(env: Env, e: any, bot: string, origin: string) {
 
   if (prompt === "/help") {
     const { value, metadata } = await env.KV.getWithMetadata<{ user: string; date: string }>(`memory:${e.channel}`);
-    return say(`${usage}\n\n記憶${metadata ? ` (<@${metadata.user}> ${metadata.date})` : ""}:\n${value ?? ""}`);
+    return say(`${usage}\n\n記憶${metadata ? ` (<@${metadata.user}> ${metadata.date})` : ""}:\n${value || "(なし)"}`);
   }
 
   if (prompt === "/bye" || prompt === "/forget") {
