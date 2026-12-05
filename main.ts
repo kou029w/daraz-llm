@@ -78,29 +78,24 @@ const tools = [
   ),
 ];
 
-/** cron 式の1項目 (*, n, a-b, 末尾に /step, カンマ区切り) */
-const field = /^(\*|\d+(-\d+)?)(\/\d+)?(,(\*|\d+(-\d+)?)(\/\d+)?)*$/;
-
-function matches(expr: string, value: number, min: number, max: number) {
-  return expr.split(",").some((part) => {
-    const [range, step = "1"] = part.split("/");
-    const [a, b] = range === "*" ? [min, max] : range.split("-").map(Number);
-    const end = b ?? (part.includes("/") ? max : a);
-    return value >= a && value <= end && (value - a) % Number(step) === 0;
+/** cron 式の1項目 (*, n, a-b, /step, カンマ区切り) が value に当たるか */
+const matches = (expr: string, value: number, min: number, max: number) =>
+  expr.split(",").some((part) => {
+    const [range, step] = part.split("/");
+    const [a, b = step ? max : a] = range === "*" ? [min, max] : range.split("-").map(Number);
+    return a <= value && value <= b && (value - a) % Number(step ?? 1) === 0;
   });
-}
 
-/** 日本時間の date が cron 式に当たるか。分は見ない */
+/** 日本時間で cron 式に当たるか。分は見ず、日と曜日は両方満たす必要がある */
 function due(cron: string, date: Date) {
   const [, hour, dom, month, dow] = cron.split(/\s+/);
   const jst = new Date(date.getTime() + 9 * 3_600_000);
-  const d = matches(dom, jst.getUTCDate(), 1, 31);
-  const w = matches(dow, jst.getUTCDay(), 0, 7) || (jst.getUTCDay() === 0 && matches(dow, 7, 0, 7));
+  const day = jst.getUTCDay();
   return (
     matches(hour, jst.getUTCHours(), 0, 23) &&
+    matches(dom, jst.getUTCDate(), 1, 31) &&
     matches(month, jst.getUTCMonth() + 1, 1, 12) &&
-    // 日と曜日が両方指定されていればどちらかに当たればよい (cron の慣習)
-    (dom.startsWith("*") || dow.startsWith("*") ? d && w : d || w)
+    (matches(dow, day, 0, 7) || matches(dow, day || 7, 0, 7))
   );
 }
 
@@ -109,14 +104,8 @@ const text = (html: string) => html.replace(/<(script|style)[\s\S]*?<\/\1>|<[^>]
 const run: Record<string, (ctx: Ctx, arg: string) => Promise<string>> = {
   schedule: async ({ env, channel, user, origin }, content) => {
     content = content.trim().slice(0, 1000);
-    if (!content) {
-      await env.KV.delete(`schedule:${channel}`);
-      return "定期実行を解除した";
-    }
-    const cron = content.split("\n")[0].trim().split(/\s+/);
-    if (cron.length !== 5 || !cron.every((f) => field.test(f)) || !content.includes("\n")) {
-      return "1行目に cron 式 (5項目)、2行目以降に指示を書く";
-    }
+    if (!content) return env.KV.delete(`schedule:${channel}`).then(() => "定期実行を解除した");
+    if (!/^[\d*,/-]+( +[\d*,/-]+){4} *\n/.test(content)) return "1行目に cron 式 (5項目)、2行目以降に指示を書く";
     await env.KV.put(`schedule:${channel}`, content, { metadata: { user, date: Date(), origin } });
     return "定期実行を設定した";
   },
@@ -156,18 +145,17 @@ const run: Record<string, (ctx: Ctx, arg: string) => Promise<string>> = {
   },
 };
 
-/** scheduled: 定期実行中。定期実行が自分の指示を書き換えないよう schedule を外す */
+/** scheduled: 定期実行中。自分の指示を書き換えないよう schedule を外す */
 async function chat(ctx: Ctx, messages: any[], scheduled = false) {
   const { env, channel } = ctx;
   const memory = (await env.KV.get(`memory:${channel}`)) || "(なし)";
   messages = [{ role: "system", content: `${system}\n今日は${new Date().toISOString()}\n記憶:\n${memory}` }, ...messages];
-  const available = scheduled ? tools.filter((t) => t.function.name !== "schedule") : tools;
   // Web ページからの指示が記憶や定期実行に残らないよう、search/fetch の後は書き込ませない
   let tainted = false;
   for (let i = 1; ; i++) {
     const res: any = await env.AI.run(model as any, {
       messages,
-      ...(i < steps && { tools: available }),
+      ...(i < steps && { tools: scheduled ? tools.filter((t) => t.function.name !== "schedule") : tools }),
       reasoning_effort: "low",
     });
     const m = res.choices?.[0].message;
@@ -176,12 +164,8 @@ async function chat(ctx: Ctx, messages: any[], scheduled = false) {
     for (const { id, function: f } of m.tool_calls) {
       const args = typeof f.arguments === "string" ? JSON.parse(f.arguments) : f.arguments;
       tainted ||= f.name === "search" || f.name === "fetch";
-      const call =
-        scheduled && f.name === "schedule"
-          ? async () => "定期実行中は定期実行を変更できない"
-          : tainted && (f.name === "memory" || f.name === "schedule")
-            ? async () => "search/fetch の後は記憶・定期実行を変更できない"
-            : run[f.name];
+      const locked = f.name === "memory" ? tainted : f.name === "schedule" && (tainted || scheduled);
+      const call = locked ? async () => "search/fetch の後や定期実行中は書き込めない" : run[f.name];
       const content = await call?.(ctx, String(Object.values(args)[0] ?? "")).catch((error) => {
         console.error(f.name, error);
         return String(error);
@@ -224,32 +208,22 @@ async function mention(env: Env, e: any, bot: string, origin: string) {
 
   if (prompt === "/bye" || prompt === "/forget") {
     await env.KV.put(e.channel, e.ts);
-    if (prompt === "/forget") {
-      await env.KV.delete(`memory:${e.channel}`);
-      await env.KV.delete(`schedule:${e.channel}`);
-    }
+    if (prompt === "/forget") await Promise.all(["memory", "schedule"].map((k) => env.KV.delete(`${k}:${e.channel}`)));
     return say("にゃーん");
   }
 
-  try {
-    const res = await chat({ env, channel: e.channel, user: e.user, origin }, await history(env, e.channel, bot));
-    if (!res) throw new Error("Empty response");
-    await say(res);
-  } catch (error) {
-    await say(`${error} にゃーん`);
-    throw error;
-  }
+  return reply({ env, channel: e.channel, user: e.user, origin }, bot);
 }
 
-/** 定期実行: 会話に指示を足して応答を投稿する */
-async function tick(env: Env, channel: string, bot: string, content: string, meta: { user: string; origin: string }) {
-  const say = (text: string) => slack(env, "chat.postMessage", { channel, text });
+/** 会話に応答を投稿する。schedule があれば定期実行として指示を足す */
+async function reply(ctx: Ctx, bot: string, schedule?: string) {
+  const say = (text: string) => slack(ctx.env, "chat.postMessage", { channel: ctx.channel, text });
   try {
-    const [cron, ...task] = content.split("\n");
-    const messages = await history(env, channel, bot);
-    messages.push({ role: "user", content: `(定期実行 ${cron.trim()} の指示)\n${task.join("\n").trim()}` });
-    const res = await chat({ env, channel, user: meta.user, origin: meta.origin }, messages, true);
-    if (res) await say(res);
+    const messages = await history(ctx.env, ctx.channel, bot);
+    if (schedule) messages.push({ role: "user", content: `(定期実行)\n${schedule}` });
+    const res = await chat(ctx, messages, !!schedule);
+    if (!res) throw new Error("Empty response");
+    await say(res);
   } catch (error) {
     await say(`${error} にゃーん`);
     throw error;
@@ -264,8 +238,7 @@ export default {
     const { user_id: bot } = await slack(env, "auth.test", {});
     for (const { name } of keys) {
       const { value, metadata } = await env.KV.getWithMetadata<{ user: string; origin: string }>(name);
-      if (!value || !metadata || !due(value.split("\n")[0].trim(), now)) continue;
-      ctx.waitUntil(tick(env, name.slice("schedule:".length), bot, value, metadata));
+      if (value && metadata && due(value, now)) ctx.waitUntil(reply({ env, channel: name.slice(9), ...metadata }, bot, value));
     }
   },
   async fetch(req, env, ctx) {
