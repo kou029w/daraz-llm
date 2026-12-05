@@ -3,8 +3,10 @@
 import variant from "@jitl/quickjs-wasmfile-release-sync";
 import wasmModule from "./node_modules/@jitl/quickjs-wasmfile-release-sync/dist/emscripten-module.wasm";
 import { newQuickJSWASMModuleFromVariant, newVariant } from "quickjs-emscripten-core";
+import { type Ctx, completed, generate, image, sign } from "./image";
+import { safeEqual, slack, verify } from "./slack";
 
-type Env = {
+export type Env = {
   /** https://api.slack.com/apps → Basic Information ページにある Signing Secret */
   SLACK_SIGNING_SECRET: string;
   /** https://api.slack.com/apps → OAuth & Permissions ページにある `xoxb-` から始まるボットトークン */
@@ -28,21 +30,6 @@ const system = `\
 const n = 10;
 const steps = 5;
 const model = "@cf/qwen/qwen3.8-27b";
-/** KiwiMix-XL V3 https://civitai.com/models/264709?modelVersionId=1075361 */
-const image = {
-  model: "urn:air:sdxl:checkpoint:civitai:264709@1075361",
-  // NoobAI-XL 系は品質タグが前提
-  prompt:
-    "masterpiece, best quality, amazing quality, very aesthetic, absurdres, newest, 1girl, solo, cat ears, cat tail, dark brown hair, sleepy smile, messy hair, oversized shirt, upper body, cute",
-  negativePrompt:
-    "worst quality, low quality, lowres, blurry, jpeg artifacts, bad anatomy, bad hands, text, watermark, signature, multiple tails, two tails",
-  scheduler: "eulerA",
-  steps: 28,
-  cfgScale: 5,
-  width: 832,
-  height: 1216,
-  clipSkip: 2,
-};
 const usage = `\
 https://github.com/kou029w/daraz-llm
 
@@ -61,34 +48,6 @@ https://github.com/kou029w/daraz-llm
 システムプロンプト:
 
 ${system}`;
-
-const enc = new TextEncoder();
-
-async function hmac(secret: string, data: string) {
-  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  return new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(data))).toHex();
-}
-
-const safeEqual = (a: string, b: string) =>
-  a.length === b.length && crypto.subtle.timingSafeEqual(enc.encode(a), enc.encode(b));
-
-async function verify(req: Request, body: string, secret: string) {
-  const ts = req.headers.get("x-slack-request-timestamp");
-  const sig = req.headers.get("x-slack-signature") ?? "";
-  if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) return false;
-  return safeEqual(`v0=${await hmac(secret, `v0:${ts}:${body}`)}`, sig);
-}
-
-async function slack(env: Env, method: string, params: Record<string, string>) {
-  const res = await fetch(`https://slack.com/api/${method}`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${env.SLACK_BOT_TOKEN}` },
-    body: new URLSearchParams(params),
-  });
-  const json = await res.json<any>();
-  if (!json.ok) throw new Error(json.error);
-  return json;
-}
 
 const tool = (name: string, description: string, arg: string) => ({
   type: "function",
@@ -110,101 +69,14 @@ const tools = [
   ),
 ];
 
-const text = (html: string) =>
-  html.replace(/<(script|style)[\s\S]*?<\/\1>|<[^>]+>/g, " ").replace(/\s+/g, " ");
-
-type Ctx = { env: Env; channel: string; origin: string };
-
-async function civitai(env: Env, path: string, init?: RequestInit) {
-  const res = await fetch(`https://orchestration.civitai.com${path}`, {
-    ...init,
-    headers: { authorization: `Bearer ${env.CIVITAI_API_TOKEN}`, "content-type": "application/json" },
-  });
-  if (!res.ok) throw new Error(`Civitai ${res.status} ${await res.text()}`);
-  return res.json<any>();
-}
-
-/** コールバック URL に付けるチャンネルの署名 */
-const sign = (env: Env, channel: string) => hmac(env.SLACK_SIGNING_SECRET, `civitai:${channel}`);
-
-/** 画像の生成を依頼して生成パラメータを得る。完成すると Civitai が callback を呼ぶ */
-async function generate({ env, channel, origin }: Ctx, prompt: string) {
-  const callback = new URL("/civitai", origin);
-  callback.searchParams.set("channel", channel);
-  callback.searchParams.set("sig", await sign(env, channel));
-  const input = {
-    ...image,
-    prompt: [image.prompt, prompt].filter(Boolean).join(", "),
-    seed: Math.floor(Math.random() * 2 ** 32),
-    quantity: 1,
-  };
-  await civitai(env, "/v2/consumer/workflows", {
-    method: "POST",
-    body: JSON.stringify({
-      // 無料の Blue Buzz を優先して使い、足りなければ購入した Buzz を使う
-      currencies: ["blue", "green", "yellow"],
-      allowMatureContent: false,
-      callbacks: [
-        {
-          url: callback.href,
-          type: ["workflow:succeeded", "workflow:failed", "workflow:expired", "workflow:canceled"],
-        },
-      ],
-      steps: [
-        {
-          $type: "textToImage",
-          input,
-        },
-      ],
-    }),
-  });
-  return input;
-}
-
-/** Civitai からの完了通知を受けて画像を投稿する */
-async function completed(env: Env, channel: string, workflowId: string) {
-  // 同じ通知が何度届いても 1 回だけ投稿する
-  const key = `civitai:${workflowId}`;
-  if (await env.KV.get(key)) return;
-  await env.KV.put(key, "1", { expirationTtl: 86_400 });
-  // 通知の内容は信用せず、自分のトークンで状態を取り直す
-  const workflow = await civitai(env, `/v2/consumer/workflows/${encodeURIComponent(workflowId)}`);
-  const output = workflow.steps?.[0]?.output?.images?.[0];
-  if (workflow.status !== "succeeded" || !output?.url) {
-    await slack(env, "chat.postMessage", { channel, text: `うまく描けなかったにゃん (${workflow.status})` });
-    return;
-  }
-  const res = await fetch(output.url);
-  if (!res.ok) throw new Error(`Image ${res.status}`);
-  const type = res.headers.get("content-type") ?? "";
-  await upload(env, channel, await res.arrayBuffer(), `daraz.${type.includes("png") ? "png" : "jpg"}`);
-}
-
-/** Slack にファイルをアップロードして投稿する */
-async function upload(env: Env, channel: string, data: ArrayBuffer, filename: string) {
-  const { upload_url, file_id } = await slack(env, "files.getUploadURLExternal", {
-    filename,
-    length: String(data.byteLength),
-  });
-  const res = await fetch(upload_url, {
-    method: "POST",
-    headers: { "content-type": "application/octet-stream" },
-    body: data,
-  });
-  if (!res.ok) throw new Error(`Upload ${res.status}`);
-  await slack(env, "files.completeUploadExternal", {
-    files: JSON.stringify([{ id: file_id, title: filename }]),
-    channel_id: channel,
-  });
-}
+const text = (html: string) => html.replace(/<(script|style)[\s\S]*?<\/\1>|<[^>]+>/g, " ").replace(/\s+/g, " ");
 
 const run: Record<string, (ctx: Ctx, arg: string) => Promise<string>> = {
   image: async (ctx, prompt) => {
     const params = await generate(ctx, prompt.trim());
     return `画像の生成を依頼した。完成したら自動で投稿される。生成パラメータ: ${JSON.stringify(params)}`;
   },
-  search: async ({ env }, query) =>
-    (await env.AI.websearch({ gatewayId: "default", query, limit: 5 })).text(),
+  search: async ({ env }, query) => (await env.AI.websearch({ gatewayId: "default", query, limit: 5 })).text(),
   fetch: async (_, url) => text(await (await fetch(url, { signal: AbortSignal.timeout(5_000) })).text()),
   js: async (_, code) => {
     let i = 0;
