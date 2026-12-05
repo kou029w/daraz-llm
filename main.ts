@@ -35,8 +35,8 @@ https://github.com/kou029w/daraz-llm
 
 使い方:
     @darazllm <prompt>  応答
-    @darazllm /bye      会話を忘れる (記憶は残る)
-    @darazllm /forget   記憶を消す
+    @darazllm /bye      会話を区切る
+    @darazllm /forget   会話も記憶も忘れる
     @darazllm /help     このテキストを表示
 
 使用する会話: 最新${n}件
@@ -149,14 +149,9 @@ async function mention(env: Env, e: any, bot: string, origin: string) {
     return say(`${usage}\n\n記憶${metadata ? ` (<@${metadata.user}> ${metadata.date})` : ""}:\n${value ?? ""}`);
   }
 
-  if (prompt === "/forget") {
-    await env.KV.delete(`memory:${e.channel}`);
-    return say("にゃーん");
-  }
-
-  // 会話を忘れる
-  if (prompt === "/bye") {
+  if (prompt === "/bye" || prompt === "/forget") {
     await env.KV.put(e.channel, e.ts);
+    if (prompt === "/forget") await env.KV.delete(`memory:${e.channel}`);
     return say("にゃーん");
   }
 
