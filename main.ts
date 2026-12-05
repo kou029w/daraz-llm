@@ -127,7 +127,9 @@ async function verifyChannel(env: Env, channel: string, sig: string) {
 
 /** 画像の生成を依頼する。完成すると Civitai が callback を呼ぶ */
 async function generate({ env, channel, origin }: Ctx, prompt: string) {
-  const { modelVersions } = await (await fetch(`https://civitai.com/api/v1/models/${imageModel.id}`)).json<any>();
+  const model = await fetch(`https://civitai.com/api/v1/models/${imageModel.id}`);
+  if (!model.ok) throw new Error(`Civitai ${model.status} ${await model.text()}`);
+  const { modelVersions } = await model.json<any>();
   const version = modelVersions.find((v: any) => v.name === imageModel.version);
   if (!version) throw new Error(`KiwiMix-XL ${imageModel.version} が見つからない`);
   const callback = new URL("/civitai", origin);
@@ -192,7 +194,11 @@ async function upload(env: Env, channel: string, data: ArrayBuffer, filename: st
     filename,
     length: String(data.byteLength),
   });
-  const res = await fetch(upload_url, { method: "POST", body: data });
+  const res = await fetch(upload_url, {
+    method: "POST",
+    headers: { "content-type": "application/octet-stream" },
+    body: data,
+  });
   if (!res.ok) throw new Error(`Upload ${res.status}`);
   await slack(env, "files.completeUploadExternal", {
     files: JSON.stringify([{ id: file_id, title: filename }]),
