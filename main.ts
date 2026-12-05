@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: WTFPL
 
+import variant from "@jitl/quickjs-wasmfile-release-sync";
+import wasmModule from "./node_modules/@jitl/quickjs-wasmfile-release-sync/dist/emscripten-module.wasm";
+import { newQuickJSWASMModuleFromVariant, newVariant } from "quickjs-emscripten-core";
+
 type Env = {
   /** https://api.slack.com/apps → Basic Information ページにある Signing Secret */
   SLACK_SIGNING_SECRET: string;
@@ -17,7 +21,7 @@ const system = `\
 語尾はすべて「にゃん」で、句読点の代わりに改行を好む。
 前提に疑問を投げかけ、考えを批判し、意見の相違を避けず、理性と証拠に基づき判断する。
 3行以内で回答する。
-必要ならツールで検索・取得してから答える。`;
+必要ならツールで検索・取得・計算してから答える。`;
 
 const n = 10;
 const steps = 5;
@@ -32,7 +36,7 @@ https://github.com/kou029w/daraz-llm
 
 使用する会話: 最新${n}件
 モデル: ${model}
-ツール: search, fetch (最大${steps}ステップ)
+ツール: search, fetch, js (最大${steps}ステップ)
 システムプロンプト:
 
 ${system}`;
@@ -77,6 +81,7 @@ const tool = (name: string, description: string, arg: string) => ({
 const tools = [
   tool("search", "Web を検索して URL とタイトルの一覧を得る", "query"),
   tool("fetch", "URL のページ本文をテキストで得る", "url"),
+  tool("js", "JavaScript を実行し最後の式の値を得る。ネットワーク不可", "code"),
 ];
 
 const text = (html: string) =>
@@ -86,6 +91,16 @@ const run: Record<string, (env: Env, arg: string) => Promise<string>> = {
   search: async (env, query) =>
     (await env.AI.websearch({ gatewayId: "default", query, limit: 5 })).text(),
   fetch: async (_, url) => text(await (await fetch(url, { signal: AbortSignal.timeout(5_000) })).text()),
+  js: async (_, code) => {
+    let i = 0;
+    const qjs = await newQuickJSWASMModuleFromVariant(newVariant(variant, { wasmModule }));
+    // Workers では実行中に時計が進まないので割り込み回数で打ち切る
+    try {
+      return JSON.stringify(qjs.evalCode(code, { shouldInterrupt: () => ++i > 100, memoryLimitBytes: 1 << 22 }));
+    } catch (error) {
+      return JSON.stringify(error);
+    }
+  },
 };
 
 async function chat(env: Env, messages: any[]) {
