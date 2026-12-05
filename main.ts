@@ -71,7 +71,7 @@ const strip = (bot: string, text = "") => text.replaceAll(`<@${bot}>`, "").trim(
 async function history(env: Env, channel: string, bot: string) {
   const { messages } = await slack(env, "conversations.history", {
     channel,
-    limit: String(n),
+    limit: n,
     oldest: (await env.KV.get(channel)) ?? "0",
   });
   return messages
@@ -110,7 +110,7 @@ async function reply(ctx: Ctx, bot: string, schedule?: string, ts?: string) {
   const { env, channel } = ctx;
   const say = (text: string) => slack(env, "chat.postMessage", { channel, text });
   const status = (status: string) =>
-    ts && slack(env, "assistant.threads.setStatus", { channel_id: channel, thread_ts: ts, status }, true).catch(console.error);
+    ts && slack(env, "assistant.threads.setStatus", { channel_id: channel, thread_ts: ts, status }).catch(console.error);
   try {
     await status("入力中…");
     const messages = await history(env, channel, bot);
