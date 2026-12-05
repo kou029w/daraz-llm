@@ -100,7 +100,7 @@ const tools = [
 const text = (html: string) =>
   html.replace(/<(script|style)[\s\S]*?<\/\1>|<[^>]+>/g, " ").replace(/\s+/g, " ");
 
-type Ctx = { env: Env; channel: string };
+type Ctx = { env: Env; channel: string; origin: string };
 
 async function civitai(env: Env, path: string, init?: RequestInit) {
   const res = await fetch(`https://orchestration.civitai.com${path}`, {
@@ -111,17 +111,40 @@ async function civitai(env: Env, path: string, init?: RequestInit) {
   return res.json<any>();
 }
 
-/** 生成した画像の URL を得る */
-async function generate(env: Env, prompt: string) {
+const hmacKey = (secret: string) =>
+  crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+
+/** コールバック URL に付けるチャンネルの署名 */
+async function sign(env: Env, channel: string) {
+  const sig = await crypto.subtle.sign("HMAC", await hmacKey(env.SLACK_SIGNING_SECRET), enc.encode(`civitai:${channel}`));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function verifyChannel(env: Env, channel: string, sig: string) {
+  const bytes = Uint8Array.from(sig.match(/../g) ?? [], (b) => parseInt(b, 16));
+  return crypto.subtle.verify("HMAC", await hmacKey(env.SLACK_SIGNING_SECRET), bytes, enc.encode(`civitai:${channel}`));
+}
+
+/** 画像の生成を依頼する。完成すると Civitai が callback を呼ぶ */
+async function generate({ env, channel, origin }: Ctx, prompt: string) {
   const { modelVersions } = await (await fetch(`https://civitai.com/api/v1/models/${imageModel.id}`)).json<any>();
   const version = modelVersions.find((v: any) => v.name === imageModel.version);
   if (!version) throw new Error(`KiwiMix-XL ${imageModel.version} が見つからない`);
-  let workflow = await civitai(env, "/v2/consumer/workflows?wait=20", {
+  const callback = new URL("/civitai", origin);
+  callback.searchParams.set("channel", channel);
+  callback.searchParams.set("sig", await sign(env, channel));
+  await civitai(env, "/v2/consumer/workflows", {
     method: "POST",
     body: JSON.stringify({
       // 無料の Blue Buzz を優先して使い、足りなければ購入した Buzz を使う
       currencies: ["blue", "green", "yellow"],
       allowMatureContent: false,
+      callbacks: [
+        {
+          url: callback.href,
+          type: ["workflow:succeeded", "workflow:failed", "workflow:expired", "workflow:canceled"],
+        },
+      ],
       steps: [
         {
           $type: "textToImage",
@@ -142,15 +165,25 @@ async function generate(env: Env, prompt: string) {
       ],
     }),
   });
-  for (let i = 0; i < 5; i++) {
-    const image = workflow.steps?.[0]?.output?.images?.[0];
-    if (image?.available && image.url) return image.url as string;
-    if (["failed", "expired", "canceled"].includes(workflow.status)) {
-      throw new Error(`画像の生成に失敗した (${workflow.status})`);
-    }
-    workflow = await civitai(env, `/v2/consumer/workflows/${workflow.id}?wait=5`);
+}
+
+/** Civitai からの完了通知を受けて画像を投稿する */
+async function completed(env: Env, channel: string, workflowId: string) {
+  // 同じ通知が何度届いても 1 回だけ投稿する
+  const key = `civitai:${workflowId}`;
+  if (await env.KV.get(key)) return;
+  await env.KV.put(key, "1", { expirationTtl: 86_400 });
+  // 通知の内容は信用せず、自分のトークンで状態を取り直す
+  const workflow = await civitai(env, `/v2/consumer/workflows/${encodeURIComponent(workflowId)}`);
+  const image = workflow.steps?.[0]?.output?.images?.[0];
+  if (workflow.status !== "succeeded" || !image?.url) {
+    await slack(env, "chat.postMessage", { channel, text: `うまく描けなかったにゃん (${workflow.status})` });
+    return;
   }
-  throw new Error("画像の生成がタイムアウトした");
+  const res = await fetch(image.url);
+  if (!res.ok) throw new Error(`Image ${res.status}`);
+  const type = res.headers.get("content-type") ?? "";
+  await upload(env, channel, await res.arrayBuffer(), `daraz.${type.includes("png") ? "png" : "jpg"}`);
 }
 
 /** Slack にファイルをアップロードして投稿する */
@@ -168,13 +201,9 @@ async function upload(env: Env, channel: string, data: ArrayBuffer, filename: st
 }
 
 const run: Record<string, (ctx: Ctx, arg: string) => Promise<string>> = {
-  image: async ({ env, channel }, prompt) => {
-    const url = await generate(env, prompt.trim());
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`Image ${res.status}`);
-    const type = res.headers.get("content-type") ?? "";
-    await upload(env, channel, await res.arrayBuffer(), `daraz.${type.includes("png") ? "png" : "jpg"}`);
-    return "画像を投稿した";
+  image: async (ctx, prompt) => {
+    await generate(ctx, prompt.trim());
+    return "画像の生成を依頼した。完成したら自動で投稿される";
   },
   search: async ({ env }, query) =>
     (await env.AI.websearch({ gatewayId: "default", query, limit: 5 })).text(),
@@ -214,7 +243,7 @@ async function chat(ctx: Ctx, messages: any[]) {
   }
 }
 
-async function mention(env: Env, e: any, bot: string) {
+async function mention(env: Env, e: any, bot: string, origin: string) {
   const say = (text: string) => slack(env, "chat.postMessage", { channel: e.channel, text });
   const strip = (text = "") => text.replaceAll(`<@${bot}>`, "").trim();
   const prompt = strip(e.text);
@@ -234,7 +263,7 @@ async function mention(env: Env, e: any, bot: string) {
       oldest: (await env.KV.get(e.channel)) ?? "0",
     });
     const res = await chat(
-      { env, channel: e.channel },
+      { env, channel: e.channel, origin },
       messages
         .filter((m: any) => strip(m.text))
         .reverse()
@@ -253,6 +282,16 @@ async function mention(env: Env, e: any, bot: string) {
 
 export default {
   async fetch(req, env, ctx) {
+    const url = new URL(req.url);
+    if (url.pathname === "/civitai") {
+      const channel = url.searchParams.get("channel") ?? "";
+      if (!(await verifyChannel(env, channel, url.searchParams.get("sig") ?? ""))) {
+        return new Response(null, { status: 401 });
+      }
+      const { workflowId } = await req.json<any>();
+      if (workflowId) ctx.waitUntil(completed(env, channel, String(workflowId)));
+      return new Response();
+    }
     const body = await req.text();
     if (!(await verify(req, body, env.SLACK_SIGNING_SECRET))) {
       return new Response(null, { status: 401 });
@@ -262,7 +301,7 @@ export default {
     const dm = event?.channel_type === "im" && !event.subtype && !event.bot_id;
     // 応答に時間がかかると Slack が再送するので無視
     if ((event?.type === "app_mention" || dm) && !req.headers.has("x-slack-retry-num")) {
-      ctx.waitUntil(mention(env, event, authorizations[0].user_id));
+      ctx.waitUntil(mention(env, event, authorizations[0].user_id, url.origin));
     }
     return new Response();
   },
