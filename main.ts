@@ -116,32 +116,39 @@ async function generate(env: Env, prompt: string) {
   const { modelVersions } = await (await fetch(`https://civitai.com/api/v1/models/${imageModel.id}`)).json<any>();
   const version = modelVersions.find((v: any) => v.name === imageModel.version);
   if (!version) throw new Error(`KiwiMix-XL ${imageModel.version} が見つからない`);
-  let { token, jobs } = await civitai(env, "/v1/consumer/jobs?wait=true", {
+  let workflow = await civitai(env, "/v2/consumer/workflows?wait=20", {
     method: "POST",
     body: JSON.stringify({
-      $type: "textToImage",
-      baseModel: "SDXL",
-      model: `urn:air:sdxl:checkpoint:civitai:${imageModel.id}@${version.id}`,
-      params: {
-        prompt: [imagePrompt, prompt].filter(Boolean).join(", "),
-        negativePrompt: imageNegative,
-        scheduler: "EulerA",
-        steps: 28,
-        cfgScale: 5,
-        width: 832,
-        height: 1216,
-        seed: -1,
-        clipSkip: 2,
-      },
-      quantity: 1,
+      // 無料の Blue Buzz を優先して使い、足りなければ購入した Buzz を使う
+      currencies: ["blue", "green", "yellow"],
+      allowMatureContent: false,
+      steps: [
+        {
+          $type: "textToImage",
+          input: {
+            model: `urn:air:sdxl:checkpoint:civitai:${imageModel.id}@${version.id}`,
+            prompt: [imagePrompt, prompt].filter(Boolean).join(", "),
+            negativePrompt: imageNegative,
+            scheduler: "eulerA",
+            steps: 28,
+            cfgScale: 5,
+            width: 832,
+            height: 1216,
+            seed: Math.floor(Math.random() * 2 ** 32),
+            clipSkip: 2,
+            quantity: 1,
+          },
+        },
+      ],
     }),
   });
-  for (let i = 0; i < 10; i++) {
-    const result = [jobs?.[0]?.result].flat()[0];
-    if (result?.available && result.blobUrl) return result.blobUrl as string;
-    if (jobs?.[0] && !jobs[0].scheduled) throw new Error("画像の生成に失敗した");
-    await new Promise((r) => setTimeout(r, 2_000));
-    ({ jobs } = await civitai(env, `/v1/consumer/jobs?token=${encodeURIComponent(token)}&wait=true`));
+  for (let i = 0; i < 5; i++) {
+    const image = workflow.steps?.[0]?.output?.images?.[0];
+    if (image?.available && image.url) return image.url as string;
+    if (["failed", "expired", "canceled"].includes(workflow.status)) {
+      throw new Error(`画像の生成に失敗した (${workflow.status})`);
+    }
+    workflow = await civitai(env, `/v2/consumer/workflows/${workflow.id}?wait=5`);
   }
   throw new Error("画像の生成がタイムアウトした");
 }
@@ -198,7 +205,10 @@ async function chat(ctx: Ctx, messages: any[]) {
     messages.push(m);
     for (const { id, function: f } of m.tool_calls) {
       const args = typeof f.arguments === "string" ? JSON.parse(f.arguments) : f.arguments;
-      const content = await run[f.name]?.(ctx, String(Object.values(args)[0] ?? "")).catch(String);
+      const content = await run[f.name]?.(ctx, String(Object.values(args)[0] ?? "")).catch((error) => {
+        console.error(f.name, error);
+        return String(error);
+      });
       messages.push({ role: "tool", tool_call_id: id, content: String(content).slice(0, 8_000) });
     }
   }
