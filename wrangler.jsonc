@@ -1,0 +1,6 @@
+{
+  "name": "daraz-llm",
+  "main": "main.ts",
+  "compatibility_date": "2026-12-01",
+  "kv_namespaces": [{ "binding": "KV" }]
+}

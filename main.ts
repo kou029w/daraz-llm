@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: WTFPL
 
-const {
+type Env = {
   /** https://console.groq.com/keys */
-  GROQ_API_KEY = "",
+  GROQ_API_KEY: string;
   /** https://api.slack.com/apps → Basic Information ページにある Signing Secret */
-  SLACK_SIGNING_SECRET = "",
-  /** https://api.slack.com/apps → Permissions ページにある `xoxb-` から始まるボットトークン */
-  SLACK_BOT_TOKEN = "",
-} = Deno.env.toObject();
+  SLACK_SIGNING_SECRET: string;
+  /** https://api.slack.com/apps → OAuth & Permissions ページにある `xoxb-` から始まるボットトークン */
+  SLACK_BOT_TOKEN: string;
+  /** /bye した時刻をチャンネルごとに記録 */
+  KV: KVNamespace;
+};
 
 const system = `\
 あなたは「だらずさん」です。
@@ -20,9 +22,8 @@ const system = `\
 const n = 10;
 const model = "openai/gpt-oss-120b";
 const baseURL = "https://api.groq.com/openai/v1";
-const separatorRegex = /[<>]|[^\p{L}\p{N}\p{P}\p{S}]+/u;
 const usage = `\
-https://dash.deno.com/playground/darazllm
+https://github.com/kou029w/daraz-llm
 
 使い方:
     @darazllm <prompt>  応答
@@ -32,83 +33,105 @@ https://dash.deno.com/playground/darazllm
 使用する会話: 最新${n}件
 モデル: ${model}
 ベースURL: ${baseURL}
-区切り文字: ${separatorRegex}
 システムプロンプト:
 
 ${system}`;
 
-import OpenAI from "jsr:@openai/openai";
-import bolt from "npm:@slack/bolt";
+const enc = new TextEncoder();
 
-type Messages = Array<OpenAI.Chat.ChatCompletionMessageParam>;
-
-const openai = new OpenAI({
-  baseURL,
-  apiKey: GROQ_API_KEY,
-  timeout: 10_000,
-});
-
-const kv = await Deno.openKv();
-
-async function chat(messages: Messages): Promise<string | null> {
-  const res = await openai.chat.completions.create({
-    model,
-    messages: [{ role: "system", content: system }, ...messages],
-  });
-
-  return res.choices[0].message.content;
+async function verify(req: Request, body: string, secret: string) {
+  const ts = req.headers.get("x-slack-request-timestamp");
+  const sig = req.headers.get("x-slack-signature")?.slice(3) ?? "";
+  if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) return false;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["verify"],
+  );
+  const hex = Uint8Array.from(sig.match(/../g) ?? [], (b) => parseInt(b, 16));
+  return crypto.subtle.verify("HMAC", key, hex, enc.encode(`v0:${ts}:${body}`));
 }
 
-const app = new bolt.App({
-  token: SLACK_BOT_TOKEN,
-  signingSecret: SLACK_SIGNING_SECRET,
-});
+async function slack(env: Env, method: string, params: Record<string, string>) {
+  const res = await fetch(`https://slack.com/api/${method}`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${env.SLACK_BOT_TOKEN}` },
+    body: new URLSearchParams(params),
+  });
+  const json = await res.json<any>();
+  if (!json.ok) throw new Error(json.error);
+  return json;
+}
 
-app.message(async (c) => {
-  if (!("text" in c.message) || c.message.text === undefined) return;
+async function chat(env: Env, messages: Array<{ role: string; content: string }>) {
+  const res = await fetch(`${baseURL}/chat/completions`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${env.GROQ_API_KEY}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      model,
+      messages: [{ role: "system", content: system }, ...messages],
+    }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  const json = await res.json<any>();
+  return json.choices[0].message.content as string | null;
+}
 
-  const mention = `<@${c.context.botUserId}>`;
-  const isMention = c.message.text.includes(mention);
-  const prompt = c.message.text.replace(mention, "").trim();
+async function mention(env: Env, e: any, bot: string) {
+  const say = (text: string) => slack(env, "chat.postMessage", { channel: e.channel, text });
+  const strip = (text = "") => text.replaceAll(`<@${bot}>`, "").trim();
+  const prompt = strip(e.text);
 
-  if (isMention && prompt === "/help") {
-    await c.say(usage);
-    return;
-  }
+  if (prompt === "/help") return say(usage);
 
   // すべてを忘れる
-  if (isMention && prompt === "/bye") {
-    await kv.delete(["channel", c.message.channel]);
-    await c.say("にゃーん");
-    return;
+  if (prompt === "/bye") {
+    await env.KV.put(e.channel, e.ts);
+    return say("にゃーん");
   }
 
-  const kve = await kv.get<Messages>(["channel", c.message.channel]);
-  const messages = kve.value ?? [];
+  try {
+    const { messages } = await slack(env, "conversations.history", {
+      channel: e.channel,
+      limit: String(n),
+      oldest: (await env.KV.get(e.channel)) ?? "0",
+    });
+    const res = await chat(
+      env,
+      messages
+        .filter((m: any) => strip(m.text))
+        .reverse()
+        .map((m: any) => ({
+          role: m.user === bot ? "assistant" : "user",
+          content: strip(m.text),
+        })),
+    );
+    if (!res) throw new Error("Empty response");
+    await say(res);
+  } catch (error) {
+    await say(`${error} にゃーん`);
+    throw error;
+  }
+}
 
-  const content: Array<OpenAI.Chat.ChatCompletionContentPart> = prompt
-    .split(separatorRegex)
-    .filter(Boolean)
-    .map((text) => ({ type: "text", text }));
-
-  if (content.length > 0) messages.push({ role: "user", content });
-
-  if (isMention) {
-    try {
-      const res = await chat(messages.slice(-n));
-
-      if (!res) throw new Error("Empty response");
-
-      messages.push({ role: "assistant", content: res });
-      await c.say(res);
-    } catch (error) {
-      await kv.delete(["channel", c.message.channel]);
-      await c.say(`${error} にゃーん`);
-      throw error;
+export default {
+  async fetch(req, env, ctx) {
+    const body = await req.text();
+    if (!(await verify(req, body, env.SLACK_SIGNING_SECRET))) {
+      return new Response(null, { status: 401 });
     }
-  }
-
-  await kv.set(["channel", c.message.channel], messages);
-});
-
-await app.start();
+    const { type, challenge, event, authorizations } = JSON.parse(body);
+    if (type === "url_verification") return new Response(challenge);
+    // 応答に時間がかかると Slack が再送するので無視
+    if (event?.type === "app_mention" && !req.headers.has("x-slack-retry-num")) {
+      ctx.waitUntil(mention(env, event, authorizations[0].user_id));
+    }
+    return new Response();
+  },
+} satisfies ExportedHandler<Env>;

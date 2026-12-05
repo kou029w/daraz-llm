@@ -1,6 +1,0 @@
-{
-  "imports": {
-    "@openai/openai": "jsr:@openai/openai@^4.79.1",
-    "@slack/bolt": "npm:@slack/bolt@^4.2.0"
-  }
-}
