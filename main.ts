@@ -163,10 +163,11 @@ async function mention(env: Env, e: any, bot: string, origin: string) {
 async function reply(ctx: Ctx, bot: string, schedule?: string, trigger?: any) {
   const { env, channel } = ctx;
   const say = (text: string) => slack(env, "chat.postMessage", { channel, text });
-  // processing の間 Slack 標準の生成中表示が出る。応答後に active に戻さないと消えない
+  // processing の間 Slack 標準の生成中表示が出る。応答後に closed にして消す
+  // 応答はスレッドの外に出すので、このセッションでは続けて応答しない
   // https://docs.slack.dev/reference/methods/agents.sessions.setStatus
   const thread_ts = trigger?.thread_ts ?? trigger?.ts;
-  const status = (status: "processing" | "active") =>
+  const status = (status: "processing" | "closed") =>
     thread_ts && slack(env, "agents.sessions.setStatus", { channel_id: channel, thread_ts, status }).catch(console.error);
   try {
     await status("processing");
@@ -179,7 +180,7 @@ async function reply(ctx: Ctx, bot: string, schedule?: string, trigger?: any) {
     await say(`${error} にゃーん`);
     throw error;
   } finally {
-    await status("active");
+    await status("closed");
   }
 }
 
