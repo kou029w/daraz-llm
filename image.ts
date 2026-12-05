@@ -8,9 +8,9 @@ export type Ctx = { env: Env; channel: string; origin: string };
 /** KiwiMix-XL V3 https://civitai.com/models/264709?modelVersionId=1075361 */
 export const image = {
   model: "urn:air:sdxl:checkpoint:civitai:264709@1075361",
-  // ベースのプロンプト。LLM はこれを元に全体を書き換える。NoobAI-XL 系は品質タグが前提
+  // 品質タグ (NoobAI-XL 系の前提) とだらずさんの外見だけ固定し、場面は LLM が書く
   prompt:
-    "masterpiece, best quality, amazing quality, very aesthetic, absurdres, newest, 1girl, solo, cat ears, cat tail, dark brown hair, sleepy smile, messy hair, oversized shirt, upper body, cute",
+    "masterpiece, best quality, amazing quality, very aesthetic, absurdres, newest, 1girl, solo, cat ears, cat tail, dark brown hair, messy hair",
   negativePrompt:
     "worst quality, low quality, lowres, blurry, jpeg artifacts, bad anatomy, bad hands, text, watermark, signature, multiple tails, two tails",
   scheduler: "eulerA",
@@ -33,14 +33,14 @@ async function civitai(env: Env, path: string, init?: RequestInit) {
 /** コールバック URL に付けるチャンネルの署名 */
 export const sign = (env: Env, channel: string) => hmac(env.SLACK_SIGNING_SECRET, `civitai:${channel}`);
 
-/** 画像の生成を依頼して生成パラメータを得る。prompt が空ならベースのまま。完成すると Civitai が callback を呼ぶ */
+/** 画像の生成を依頼して生成パラメータを得る。完成すると Civitai が callback を呼ぶ */
 export async function generate({ env, channel, origin }: Ctx, prompt: string) {
   const callback = new URL("/civitai", origin);
   callback.searchParams.set("channel", channel);
   callback.searchParams.set("sig", await sign(env, channel));
   const input = {
     ...image,
-    prompt: prompt || image.prompt,
+    prompt: [image.prompt, prompt].filter(Boolean).join(", "),
     seed: Math.floor(Math.random() * 2 ** 32),
     quantity: 1,
   };

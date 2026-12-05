@@ -42,7 +42,7 @@ https://github.com/kou029w/daraz-llm
 モデル: ${model}
 画像: KiwiMix-XL V3 (${image.model})
     ${image.width}x${image.height} ${image.scheduler} ${image.steps}steps CFG${image.cfgScale} ClipSkip${image.clipSkip}
-    ベースプロンプト: ${image.prompt}
+    固定プロンプト: ${image.prompt}
     ネガティブ: ${image.negativePrompt}
 ツール: search, fetch, js, image (最大${steps}ステップ)
 システムプロンプト:
@@ -64,7 +64,7 @@ const tools = [
   tool("js", "JavaScript を実行し最後の式の値を得る。ネットワーク不可", "code"),
   tool(
     "image",
-    `画像を生成して投稿する。prompt にはプロンプト全体を英語の Danbooru タグでカンマ区切りで書く。ベースは「${image.prompt}」で、品質タグも含めて自由に足し引きしてよい。空ならベースのまま`,
+    "だらずさんの画像を生成して投稿する。品質タグと外見 (猫耳・尻尾・焦げ茶のぼさぼさ髪) は自動で付く。prompt には場面を英語の Danbooru タグでカンマ区切りで書く: いつ (時間帯・季節・天気)、どこで (場所・背景)、何をしているか (動作・表情・服装・持ち物・構図)。例: night, winter, snowing, kotatsu, sleeping, pajamas, holding mug, from above",
     "prompt",
   ),
 ];
