@@ -110,7 +110,7 @@ async function reply(ctx: Ctx, bot: string, schedule?: string, ts?: string) {
   const { env, channel } = ctx;
   const say = (text: string) => slack(env, "chat.postMessage", { channel, text });
   const status = (status: string) =>
-    ts && slack(env, "assistant.threads.setStatus", { channel_id: channel, thread_ts: ts, status }).catch(console.error);
+    ts && slack(env, "assistant.threads.setStatus", { channel_id: channel, thread_ts: ts, status }, true).catch(console.error);
   try {
     await status("入力中…");
     const messages = await history(env, channel, bot);

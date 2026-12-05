@@ -20,11 +20,15 @@ export async function verify(req: Request, body: string, secret: string) {
   return safeEqual(`v0=${await hmac(secret, `v0:${ts}:${body}`)}`, sig);
 }
 
-export async function slack(env: Env, method: string, params: Record<string, string>) {
+/** json: フォーム形式では空文字の値が欠落扱いになるため、空文字を送るときに使う */
+export async function slack(env: Env, method: string, params: Record<string, string>, json = false) {
   const res = await fetch(`https://slack.com/api/${method}`, {
     method: "POST",
-    headers: { authorization: `Bearer ${env.SLACK_BOT_TOKEN}` },
-    body: new URLSearchParams(params),
+    headers: {
+      authorization: `Bearer ${env.SLACK_BOT_TOKEN}`,
+      ...(json && { "content-type": "application/json; charset=utf-8" }),
+    },
+    body: json ? JSON.stringify(params) : new URLSearchParams(params),
   });
   const json = await res.json<any>();
   if (!json.ok) throw new Error(json.error);
