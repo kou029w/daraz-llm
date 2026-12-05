@@ -28,13 +28,21 @@ const system = `\
 const n = 10;
 const steps = 5;
 const model = "@cf/qwen/qwen3.8-27b";
-/** KiwiMix-XL https://civitai.com/models/264709 */
-const imageModel = { id: 264709, version: "V3" };
-// NoobAI-XL 系は品質タグが前提
-const imagePrompt =
-  "masterpiece, best quality, amazing quality, very aesthetic, absurdres, newest, 1girl, solo, cat ears, cat tail, dark brown hair, sleepy smile, messy hair, oversized shirt, upper body, cute";
-const imageNegative =
-  "worst quality, low quality, lowres, blurry, jpeg artifacts, bad anatomy, bad hands, text, watermark, signature, multiple tails, two tails";
+/** KiwiMix-XL V3 https://civitai.com/models/264709?modelVersionId=1075361 */
+const image = {
+  model: "urn:air:sdxl:checkpoint:civitai:264709@1075361",
+  // NoobAI-XL 系は品質タグが前提
+  prompt:
+    "masterpiece, best quality, amazing quality, very aesthetic, absurdres, newest, 1girl, solo, cat ears, cat tail, dark brown hair, sleepy smile, messy hair, oversized shirt, upper body, cute",
+  negativePrompt:
+    "worst quality, low quality, lowres, blurry, jpeg artifacts, bad anatomy, bad hands, text, watermark, signature, multiple tails, two tails",
+  scheduler: "eulerA",
+  steps: 28,
+  cfgScale: 5,
+  width: 832,
+  height: 1216,
+  clipSkip: 2,
+};
 const usage = `\
 https://github.com/kou029w/daraz-llm
 
@@ -45,7 +53,10 @@ https://github.com/kou029w/daraz-llm
 
 使用する会話: 最新${n}件
 モデル: ${model}
-画像: KiwiMix-XL ${imageModel.version}
+画像: KiwiMix-XL V3 (${image.model})
+    ${image.width}x${image.height} ${image.scheduler} ${image.steps}steps CFG${image.cfgScale} ClipSkip${image.clipSkip}
+    プロンプト: ${image.prompt}
+    ネガティブ: ${image.negativePrompt}
 ツール: search, fetch, js, image (最大${steps}ステップ)
 システムプロンプト:
 
@@ -53,19 +64,19 @@ ${system}`;
 
 const enc = new TextEncoder();
 
+async function hmac(secret: string, data: string) {
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(data))).toHex();
+}
+
+const safeEqual = (a: string, b: string) =>
+  a.length === b.length && crypto.subtle.timingSafeEqual(enc.encode(a), enc.encode(b));
+
 async function verify(req: Request, body: string, secret: string) {
   const ts = req.headers.get("x-slack-request-timestamp");
-  const sig = req.headers.get("x-slack-signature")?.slice(3) ?? "";
+  const sig = req.headers.get("x-slack-signature") ?? "";
   if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) return false;
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["verify"],
-  );
-  const hex = Uint8Array.from(sig.match(/../g) ?? [], (b) => parseInt(b, 16));
-  return crypto.subtle.verify("HMAC", key, hex, enc.encode(`v0:${ts}:${body}`));
+  return safeEqual(`v0=${await hmac(secret, `v0:${ts}:${body}`)}`, sig);
 }
 
 async function slack(env: Env, method: string, params: Record<string, string>) {
@@ -113,41 +124,18 @@ async function civitai(env: Env, path: string, init?: RequestInit) {
   return res.json<any>();
 }
 
-const hmacKey = (secret: string) =>
-  crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
-
 /** コールバック URL に付けるチャンネルの署名 */
-async function sign(env: Env, channel: string) {
-  const sig = await crypto.subtle.sign("HMAC", await hmacKey(env.SLACK_SIGNING_SECRET), enc.encode(`civitai:${channel}`));
-  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-async function verifyChannel(env: Env, channel: string, sig: string) {
-  const bytes = Uint8Array.from(sig.match(/../g) ?? [], (b) => parseInt(b, 16));
-  return crypto.subtle.verify("HMAC", await hmacKey(env.SLACK_SIGNING_SECRET), bytes, enc.encode(`civitai:${channel}`));
-}
+const sign = (env: Env, channel: string) => hmac(env.SLACK_SIGNING_SECRET, `civitai:${channel}`);
 
 /** 画像の生成を依頼して生成パラメータを得る。完成すると Civitai が callback を呼ぶ */
 async function generate({ env, channel, origin }: Ctx, prompt: string) {
-  const model = await fetch(`https://civitai.com/api/v1/models/${imageModel.id}`);
-  if (!model.ok) throw new Error(`Civitai ${model.status} ${await model.text()}`);
-  const { modelVersions } = await model.json<any>();
-  const version = modelVersions.find((v: any) => v.name === imageModel.version);
-  if (!version) throw new Error(`KiwiMix-XL ${imageModel.version} が見つからない`);
   const callback = new URL("/civitai", origin);
   callback.searchParams.set("channel", channel);
   callback.searchParams.set("sig", await sign(env, channel));
   const input = {
-    model: `urn:air:sdxl:checkpoint:civitai:${imageModel.id}@${version.id}`,
-    prompt: [imagePrompt, prompt].filter(Boolean).join(", "),
-    negativePrompt: imageNegative,
-    scheduler: "eulerA",
-    steps: 28,
-    cfgScale: 5,
-    width: 832,
-    height: 1216,
+    ...image,
+    prompt: [image.prompt, prompt].filter(Boolean).join(", "),
     seed: Math.floor(Math.random() * 2 ** 32),
-    clipSkip: 2,
     quantity: 1,
   };
   await civitai(env, "/v2/consumer/workflows", {
@@ -170,7 +158,7 @@ async function generate({ env, channel, origin }: Ctx, prompt: string) {
       ],
     }),
   });
-  return { ...input, model: `KiwiMix-XL ${imageModel.version} (${input.model})` };
+  return input;
 }
 
 /** Civitai からの完了通知を受けて画像を投稿する */
@@ -181,12 +169,12 @@ async function completed(env: Env, channel: string, workflowId: string) {
   await env.KV.put(key, "1", { expirationTtl: 86_400 });
   // 通知の内容は信用せず、自分のトークンで状態を取り直す
   const workflow = await civitai(env, `/v2/consumer/workflows/${encodeURIComponent(workflowId)}`);
-  const image = workflow.steps?.[0]?.output?.images?.[0];
-  if (workflow.status !== "succeeded" || !image?.url) {
+  const output = workflow.steps?.[0]?.output?.images?.[0];
+  if (workflow.status !== "succeeded" || !output?.url) {
     await slack(env, "chat.postMessage", { channel, text: `うまく描けなかったにゃん (${workflow.status})` });
     return;
   }
-  const res = await fetch(image.url);
+  const res = await fetch(output.url);
   if (!res.ok) throw new Error(`Image ${res.status}`);
   const type = res.headers.get("content-type") ?? "";
   await upload(env, channel, await res.arrayBuffer(), `daraz.${type.includes("png") ? "png" : "jpg"}`);
@@ -295,7 +283,7 @@ export default {
     const url = new URL(req.url);
     if (url.pathname === "/civitai") {
       const channel = url.searchParams.get("channel") ?? "";
-      if (!(await verifyChannel(env, channel, url.searchParams.get("sig") ?? ""))) {
+      if (!safeEqual(await sign(env, channel), url.searchParams.get("sig") ?? "")) {
         return new Response(null, { status: 401 });
       }
       const { workflowId } = await req.json<any>();
