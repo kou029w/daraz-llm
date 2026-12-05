@@ -36,7 +36,7 @@ const entities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"'
 /** <main> があれば本文はその中だけ。メニューで出力の上限を使い切らないように */
 const main = (html: string) => html.match(/<main\b[\s\S]*<\/main>/i)?.[0] ?? html;
 
-export const text = (html: string, base: string) =>
+const text = (html: string, base: string) =>
   main(html)
     .replace(/<(script|style|svg|noscript|header|nav|footer)\b[\s\S]*?<\/\1>/gi, " ")
     .replace(/<img\b[^>]*>/gi, (tag) => image(tag, base))
