@@ -3,5 +3,6 @@
   "main": "main.ts",
   "compatibility_date": "2026-12-01",
   "kv_namespaces": [{ "binding": "KV" }],
-  "ai": { "binding": "AI" }
+  "ai": { "binding": "AI" },
+  "worker_loaders": [{ "binding": "LOADER" }]
 }
