@@ -28,6 +28,7 @@ https://github.com/kou029w/daraz-llm
 使用する会話: 最新${n}件
 モデル: ${model}
 画像: ${t.image.usage}
+画像の入力: 応答するメッセージの添付画像と本文の画像 URL (最大4枚、各5MBまで)
 ツール: ${Object.values(t).map((x) => x.schema.function.name).join(", ")} (最大${steps}ステップ)
 定期実行: 毎時0分に cron 式 (日本時間) を判定し、会話と指示を渡して応答を投稿
 システムプロンプト:
@@ -80,13 +81,37 @@ async function dataUrl(env: Env, f: any) {
   return `data:${type};base64,${new Uint8Array(await res.arrayBuffer()).toBase64()}`;
 }
 
-/** 本文に画像を添える。画像は ts のメッセージのものだけ送り、他は名前だけ書く */
+const MAX_IMAGE = 5 * 1024 * 1024;
+
+/** 本文中の URL。Slack は <https://...|表示> の形で送り、& を &amp; にする */
+const links = (text: string) =>
+  [...text.matchAll(/<(https?:\/\/[^|>]+)(?:\|[^>]*)?>/g)].map((x) => x[1].replaceAll("&amp;", "&"));
+
+/** URL の先が画像なら data URL。Workers AI は外部 URL を受け付けないので取得して渡す */
+async function linkedImage(url: string) {
+  const res = await fetch(url).catch(() => undefined);
+  const type = res?.headers.get("content-type")?.split(";")[0] ?? "";
+  if (!res?.ok || !type.startsWith("image/") || Number(res.headers.get("content-length")) > MAX_IMAGE) {
+    await res?.body?.cancel();
+    return;
+  }
+  const data = new Uint8Array(await res.arrayBuffer());
+  if (data.byteLength > MAX_IMAGE) return;
+  return `data:${type};base64,${data.toBase64()}`;
+}
+
+/** 本文に画像を添える。画像は ts のメッセージの添付と本文の画像 URL だけ送り、他は名前だけ書く */
 async function content(env: Env, bot: string, m: any, ts?: string) {
   const text = strip(bot, m.text);
   const files = images(m.files);
-  if (!files.length) return text;
-  if (m.ts !== ts) return [text, ...files.map((f) => `(画像: ${f.name ?? ""})`)].filter(Boolean).join("\n");
-  const urls = await Promise.all(files.map((f) => dataUrl(env, f)));
+  if (m.ts !== ts) {
+    if (!files.length) return text;
+    return [text, ...files.map((f) => `(画像: ${f.name ?? ""})`)].filter(Boolean).join("\n");
+  }
+  const attached = await Promise.all(files.map((f) => dataUrl(env, f)));
+  const linked = await Promise.all(links(text).slice(0, 4).map(linkedImage));
+  const urls = [...attached, ...linked.filter((x) => x !== undefined)].slice(0, 4);
+  if (!urls.length) return text;
   return [
     ...(text ? [{ type: "text", text }] : []),
     ...urls.map((url) => ({ type: "image_url", image_url: { url } })),
