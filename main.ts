@@ -2,7 +2,7 @@
 
 import { safeEqual, slack, verify } from "./slack";
 import * as t from "./tools";
-import type { Ctx, Env, Job, Tool } from "./types";
+import type { Ctx, Env, Tool } from "./types";
 
 const system = `\
 あなたは「だらずさん」です。
@@ -213,15 +213,9 @@ export default {
     if (type === "url_verification") return new Response(challenge);
     const dm = event?.channel_type === "im" && (!event.subtype || event.subtype === "file_share") && !event.bot_id;
     // 応答に時間がかかると Slack が再送するので無視
-    // waitUntil は応答後 30 秒で打ち切られ、入力中表示も消せなくなるので Queue で処理する
     if ((event?.type === "app_mention" || dm) && !req.headers.has("x-slack-retry-num")) {
-      await env.QUEUE.send({ event, bot: authorizations[0].user_id, origin: url.origin });
+      ctx.waitUntil(mention(env, event, authorizations[0].user_id, url.origin));
     }
     return new Response();
   },
-  async queue(batch, env) {
-    for (const { body } of batch.messages) {
-      await mention(env, body.event, body.bot, body.origin).catch(console.error);
-    }
-  },
-} satisfies ExportedHandler<Env, Job>;
+} satisfies ExportedHandler<Env>;

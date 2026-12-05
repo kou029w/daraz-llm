@@ -4,9 +4,5 @@
   "compatibility_date": "2026-12-01",
   "kv_namespaces": [{ "binding": "KV" }],
   "ai": { "binding": "AI" },
-  "queues": {
-    "producers": [{ "queue": "daraz-llm", "binding": "QUEUE" }],
-    "consumers": [{ "queue": "daraz-llm", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 0 }]
-  },
   "triggers": { "crons": ["0 * * * *"] }
 }
