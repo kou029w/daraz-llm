@@ -9,6 +9,8 @@ type Env = {
   SLACK_SIGNING_SECRET: string;
   /** https://api.slack.com/apps → OAuth & Permissions ページにある `xoxb-` から始まるボットトークン */
   SLACK_BOT_TOKEN: string;
+  /** https://civitai.com/user/account → API Keys で作成した API キー */
+  CIVITAI_API_TOKEN: string;
   /** /bye した時刻をチャンネルごとに記録 */
   KV: KVNamespace;
   AI: Ai;
@@ -26,6 +28,11 @@ const system = `\
 const n = 10;
 const steps = 5;
 const model = "@cf/qwen/qwen3.8-27b";
+/** KiwiMix-XL https://civitai.com/models/264709 */
+const imageModel = { id: 264709, version: "V3" };
+const imagePrompt =
+  "1girl, solo, cat ears, cat tail, sleepy smile, messy hair, oversized shirt, upper body, bright cheerful atmosphere, minimal details, cute";
+const imageNegative = "multiple tails, two tails";
 const usage = `\
 https://github.com/kou029w/daraz-llm
 
@@ -36,7 +43,8 @@ https://github.com/kou029w/daraz-llm
 
 使用する会話: 最新${n}件
 モデル: ${model}
-ツール: search, fetch, js (最大${steps}ステップ)
+画像: KiwiMix-XL ${imageModel.version}
+ツール: search, fetch, js, image (最大${steps}ステップ)
 システムプロンプト:
 
 ${system}`;
@@ -82,13 +90,86 @@ const tools = [
   tool("search", "Web を検索して URL とタイトルの一覧を得る", "query"),
   tool("fetch", "URL のページ本文をテキストで得る", "url"),
   tool("js", "JavaScript を実行し最後の式の値を得る。ネットワーク不可", "code"),
+  tool(
+    "image",
+    "だらずさんの画像を生成して投稿する。prompt には追加する英語のタグをカンマ区切りで書く (例: holding fish, sunset)。不要なら空文字",
+    "prompt",
+  ),
 ];
 
 const text = (html: string) =>
   html.replace(/<(script|style)[\s\S]*?<\/\1>|<[^>]+>/g, " ").replace(/\s+/g, " ");
 
-const run: Record<string, (env: Env, arg: string) => Promise<string>> = {
-  search: async (env, query) =>
+type Ctx = { env: Env; channel: string };
+
+async function civitai(env: Env, path: string, init?: RequestInit) {
+  const res = await fetch(`https://orchestration.civitai.com${path}`, {
+    ...init,
+    headers: { authorization: `Bearer ${env.CIVITAI_API_TOKEN}`, "content-type": "application/json" },
+  });
+  if (!res.ok) throw new Error(`Civitai ${res.status} ${await res.text()}`);
+  return res.json<any>();
+}
+
+/** 生成した画像の URL を得る */
+async function generate(env: Env, prompt: string) {
+  const { modelVersions } = await (await fetch(`https://civitai.com/api/v1/models/${imageModel.id}`)).json<any>();
+  const version = modelVersions.find((v: any) => v.name === imageModel.version);
+  if (!version) throw new Error(`KiwiMix-XL ${imageModel.version} が見つからない`);
+  let { token, jobs } = await civitai(env, "/v1/consumer/jobs?wait=true", {
+    method: "POST",
+    body: JSON.stringify({
+      $type: "textToImage",
+      baseModel: "SDXL",
+      model: `urn:air:sdxl:checkpoint:civitai:${imageModel.id}@${version.id}`,
+      params: {
+        prompt: [imagePrompt, prompt].filter(Boolean).join(", "),
+        negativePrompt: imageNegative,
+        scheduler: "EulerA",
+        steps: 28,
+        cfgScale: 5,
+        width: 832,
+        height: 1216,
+        seed: -1,
+        clipSkip: 2,
+      },
+      quantity: 1,
+    }),
+  });
+  for (let i = 0; i < 10; i++) {
+    const result = [jobs?.[0]?.result].flat()[0];
+    if (result?.available && result.blobUrl) return result.blobUrl as string;
+    if (jobs?.[0] && !jobs[0].scheduled) throw new Error("画像の生成に失敗した");
+    await new Promise((r) => setTimeout(r, 2_000));
+    ({ jobs } = await civitai(env, `/v1/consumer/jobs?token=${encodeURIComponent(token)}&wait=true`));
+  }
+  throw new Error("画像の生成がタイムアウトした");
+}
+
+/** Slack にファイルをアップロードして投稿する */
+async function upload(env: Env, channel: string, data: ArrayBuffer, filename: string) {
+  const { upload_url, file_id } = await slack(env, "files.getUploadURLExternal", {
+    filename,
+    length: String(data.byteLength),
+  });
+  const res = await fetch(upload_url, { method: "POST", body: data });
+  if (!res.ok) throw new Error(`Upload ${res.status}`);
+  await slack(env, "files.completeUploadExternal", {
+    files: JSON.stringify([{ id: file_id, title: filename }]),
+    channel_id: channel,
+  });
+}
+
+const run: Record<string, (ctx: Ctx, arg: string) => Promise<string>> = {
+  image: async ({ env, channel }, prompt) => {
+    const url = await generate(env, prompt.trim());
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Image ${res.status}`);
+    const type = res.headers.get("content-type") ?? "";
+    await upload(env, channel, await res.arrayBuffer(), `daraz.${type.includes("png") ? "png" : "jpg"}`);
+    return "画像を投稿した";
+  },
+  search: async ({ env }, query) =>
     (await env.AI.websearch({ gatewayId: "default", query, limit: 5 })).text(),
   fetch: async (_, url) => text(await (await fetch(url, { signal: AbortSignal.timeout(5_000) })).text()),
   js: async (_, code) => {
@@ -103,7 +184,8 @@ const run: Record<string, (env: Env, arg: string) => Promise<string>> = {
   },
 };
 
-async function chat(env: Env, messages: any[]) {
+async function chat(ctx: Ctx, messages: any[]) {
+  const { env } = ctx;
   messages = [{ role: "system", content: `${system}\n今日は${new Date().toISOString()}` }, ...messages];
   for (let i = 1; ; i++) {
     const res: any = await env.AI.run(model as any, {
@@ -116,7 +198,7 @@ async function chat(env: Env, messages: any[]) {
     messages.push(m);
     for (const { id, function: f } of m.tool_calls) {
       const args = typeof f.arguments === "string" ? JSON.parse(f.arguments) : f.arguments;
-      const content = await run[f.name]?.(env, Object.values(args)[0] as string).catch(String);
+      const content = await run[f.name]?.(ctx, String(Object.values(args)[0] ?? "")).catch(String);
       messages.push({ role: "tool", tool_call_id: id, content: String(content).slice(0, 8_000) });
     }
   }
@@ -142,7 +224,7 @@ async function mention(env: Env, e: any, bot: string) {
       oldest: (await env.KV.get(e.channel)) ?? "0",
     });
     const res = await chat(
-      env,
+      { env, channel: e.channel },
       messages
         .filter((m: any) => strip(m.text))
         .reverse()
