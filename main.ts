@@ -32,7 +32,7 @@ const steps = 5;
 const model = "@cf/qwen/qwen3.8-27b";
 const usage = `\
 https://github.com/kou029w/daraz-llm
-
+\`\`\`
 使い方:
     @darazllm <prompt>  応答
     @darazllm /bye      すべて忘れる
@@ -47,7 +47,8 @@ https://github.com/kou029w/daraz-llm
 ツール: search, fetch, js, image (最大${steps}ステップ)
 システムプロンプト:
 
-${system}`;
+${system}
+\`\`\``;
 
 const tool = (name: string, description: string, arg: string) => ({
   type: "function",
