@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: WTFPL
 
 type Env = {
-  /** https://console.groq.com/keys */
-  GROQ_API_KEY: string;
   /** https://api.slack.com/apps → Basic Information ページにある Signing Secret */
   SLACK_SIGNING_SECRET: string;
   /** https://api.slack.com/apps → OAuth & Permissions ページにある `xoxb-` から始まるボットトークン */
   SLACK_BOT_TOKEN: string;
   /** /bye した時刻をチャンネルごとに記録 */
   KV: KVNamespace;
+  AI: Ai;
 };
 
 const system = `\
@@ -20,8 +19,7 @@ const system = `\
 3行以内で回答する。`;
 
 const n = 10;
-const model = "openai/gpt-oss-120b";
-const baseURL = "https://api.groq.com/openai/v1";
+const model = "@cf/openai/gpt-oss-120b";
 const usage = `\
 https://github.com/kou029w/daraz-llm
 
@@ -32,7 +30,6 @@ https://github.com/kou029w/daraz-llm
 
 使用する会話: 最新${n}件
 モデル: ${model}
-ベースURL: ${baseURL}
 システムプロンプト:
 
 ${system}`;
@@ -65,22 +62,11 @@ async function slack(env: Env, method: string, params: Record<string, string>) {
   return json;
 }
 
-async function chat(env: Env, messages: Array<{ role: string; content: string }>) {
-  const res = await fetch(`${baseURL}/chat/completions`, {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${env.GROQ_API_KEY}`,
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
-      model,
-      messages: [{ role: "system", content: system }, ...messages],
-    }),
-    signal: AbortSignal.timeout(10_000),
+async function chat(env: Env, messages: Array<{ role: "user" | "assistant"; content: string }>) {
+  const res: any = await env.AI.run(model, {
+    messages: [{ role: "system" as const, content: system }, ...messages],
   });
-  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
-  const json = await res.json<any>();
-  return json.choices[0].message.content as string | null;
+  return res.choices[0].message.content as string | null;
 }
 
 async function mention(env: Env, e: any, bot: string) {
@@ -108,7 +94,7 @@ async function mention(env: Env, e: any, bot: string) {
         .filter((m: any) => strip(m.text))
         .reverse()
         .map((m: any) => ({
-          role: m.user === bot ? "assistant" : "user",
+          role: m.user === bot ? ("assistant" as const) : ("user" as const),
           content: strip(m.text),
         })),
     );
