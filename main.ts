@@ -163,7 +163,7 @@ async function mention(env: Env, e: any, bot: string, origin: string) {
 async function reply(ctx: Ctx, bot: string, schedule?: string, trigger?: any) {
   const { env, channel } = ctx;
   const say = (text: string) => slack(env, "chat.postMessage", { channel, text });
-  // 応答はスレッドの外に出すので Slack は表示を自動で消さない。必ず空文字で消す
+  // 空文字で消える。返信でも自動で消えるとあるが、応答はスレッドの外なので念のため明示的に消す
   // agents.sessions.setStatus はアプリを agent として宣言しないと not_authorized になる
   // https://docs.slack.dev/reference/methods/assistant.threads.setStatus
   const thread_ts = trigger?.thread_ts ?? trigger?.ts;
