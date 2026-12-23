@@ -6,7 +6,7 @@ export const schema = {
   type: "function",
   function: {
     name: "search",
-    description: "Web を検索して URL とタイトルの一覧を得る",
+    description: "Web を検索して URL とタイトルの一覧を得る。内容は fetch で確かめる",
     parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
   },
 } satisfies Schema;

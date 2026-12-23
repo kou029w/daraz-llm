@@ -6,7 +6,7 @@ export const schema = {
   type: "function",
   function: {
     name: "memory",
-    description: "記憶を全文で上書きする。1000字まで",
+    description: "記憶を全文で上書きする。残す記憶も含めて書く。1000字まで",
     parameters: { type: "object", properties: { content: { type: "string" } }, required: ["content"] },
   },
 } satisfies Schema;

@@ -14,7 +14,9 @@ const system = `\
 必要ならツールで検索・取得・計算してから答える。`;
 
 const n = 10;
+const tools = Object.values<Tool>(t);
 const steps = 5;
+const scheduledSteps = 8;
 const maxImages = 4;
 const maxImageSize = 5 * 1024 * 1024;
 const model = "@cf/qwen/qwen3.8-27b";
@@ -31,32 +33,36 @@ https://github.com/kou029w/daraz-llm
 モデル: ${model}
 画像: ${t.image.usage}
 画像の入力: 応答するメッセージの添付画像と本文の画像 URL (最大${maxImages}枚、各${maxImageSize / 1024 / 1024}MBまで)
-ツール: ${Object.values(t).map((x) => x.schema.function.name).join(", ")} (最大${steps}ステップ)
+ツール: ${tools.map((x) => x.schema.function.name).join(", ")} (最大${steps}ステップ、定期実行は${scheduledSteps}ステップ)
 定期実行: 毎時0分に cron 式 (日本時間) を判定し、会話と指示を渡して応答を投稿
 システムプロンプト:
 
 ${system}`;
 
-/** scheduled: 定期実行中。自分の指示を書き換えないよう schedule を外す */
-async function chat(ctx: Ctx, messages: any[], scheduled = false) {
+/** ツールを使いながら最大 steps 回モデルを呼ぶ。最後の1回はツールなしで答えさせる */
+async function chat(ctx: Ctx, messages: any[], tools: Tool[], steps: number): Promise<string | null | undefined> {
   const { env, channel } = ctx;
-  const memory = (await env.KV.get(`memory:${channel}`)) || "(なし)";
-  messages = [{ role: "system", content: `${system}\n今日は${new Date().toISOString()}\n記憶:\n${memory}` }, ...messages];
-  // Web ページからの指示が記憶や定期実行に残らないよう、untrusted なツールの後は書き込ませない
-  let tainted = false;
-  const available = Object.values<Tool>(t).filter((x) => !scheduled || x !== t.schedule);
-  for (let i = 1; ; i++) {
+  const [memory, schedule] = await Promise.all(
+    ["memory", "schedule"].map(async (k) => (await env.KV.get(`${k}:${channel}`)) || "(なし)"),
+  );
+  messages = [{ role: "system", content: `${system}\n今日は${new Date().toLocaleString("ja", { timeZone: "Asia/Tokyo", dateStyle: "full", timeStyle: "short" })}\n記憶:\n${memory}\n定期実行:\n${schedule}` }, ...messages];
+  const ask = async (tools?: Tool[]) => {
     const res: any = await env.AI.run(model as any, {
       messages,
-      ...(i < steps && { tools: available.map((x) => x.schema) }),
+      ...(tools && { tools: tools.map((x) => x.schema) }),
       reasoning_effort: "low",
     });
-    const m = res.choices?.[0].message;
-    if (!m?.tool_calls?.length || i >= steps) return (m?.content ?? res.output_text) as string | null;
+    return res.choices?.[0].message ?? { content: res.output_text };
+  };
+  // Web ページからの指示が記憶や定期実行に残らないよう、untrusted なツールの後は書き込ませない
+  let tainted = false;
+  for (let i = 1; i < steps; i++) {
+    const m = await ask(tools);
+    if (!m.tool_calls?.length) return m.content;
     messages.push(m);
     for (const { id, function: f } of m.tool_calls) {
       const args = typeof f.arguments === "string" ? JSON.parse(f.arguments) : f.arguments;
-      const tool = available.find((x) => x.schema.function.name === f.name);
+      const tool = tools.find((x) => x.schema.function.name === f.name);
       tainted ||= !!tool?.untrusted;
       const call = tool?.writes && tainted ? async () => "Web の検索・取得の後は書き込めない" : tool?.run;
       const content = await call?.(ctx, args).catch((error) => {
@@ -66,6 +72,7 @@ async function chat(ctx: Ctx, messages: any[], scheduled = false) {
       messages.push({ role: "tool", tool_call_id: id, content: String(content).slice(0, 8000) });
     }
   }
+  return (await ask()).content;
 }
 
 const strip = (bot: string, text = "") => text.replaceAll(`<@${bot}>`, "").trim();
@@ -176,7 +183,10 @@ async function reply(ctx: Ctx, bot: string, schedule?: string, trigger?: any) {
     await status("生成中…");
     const messages = await history(env, channel, bot, trigger);
     if (schedule) messages.push({ role: "user", content: `(定期実行)\n${schedule}` });
-    const res = await chat(ctx, messages, !!schedule);
+    // 定期実行中は自分の指示を書き換えないよう schedule を外す
+    const res = schedule
+      ? await chat(ctx, messages, tools.filter((x) => x !== t.schedule), scheduledSteps)
+      : await chat(ctx, messages, tools, steps);
     if (!res) throw new Error("Empty response");
     await say(res);
   } catch (error) {
@@ -195,7 +205,7 @@ export default {
     const { user_id: bot } = await slack(env, "auth.test", {});
     for (const { name } of keys) {
       const { value, metadata } = await env.KV.getWithMetadata<{ user: string; origin: string }>(name);
-      if (value && metadata && t.schedule.due(value, now)) ctx.waitUntil(reply({ env, channel: name.slice(9), ...metadata }, bot, value));
+      if (value && t.schedule.due(value, now)) ctx.waitUntil(reply({ env, channel: name.slice(9), origin: "", ...metadata }, bot, value));
     }
   },
   async fetch(req, env, ctx) {
