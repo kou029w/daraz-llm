@@ -52,13 +52,23 @@ async function chat(ctx: Ctx, messages: any[], tools: Tool[], steps: number): Pr
       ...(tools && { tools: tools.map((x) => x.schema) }),
       reasoning_effort: "low",
     });
-    return res.choices?.[0].message ?? { content: res.output_text };
+    const m = res.choices?.[0].message ?? { content: res.output_text };
+    if (!m.tool_calls?.length && !m.content?.trim()) {
+      console.warn("Empty response", { channel, finish_reason: res.choices?.[0].finish_reason, usage: res.usage });
+    }
+    return m;
   };
   // Web ページからの指示が記憶や定期実行に残らないよう、untrusted なツールの後は書き込ませない
   let tainted = false;
+  let empty = 0;
   for (let i = 1; i < steps; i++) {
     const m = await ask(tools);
-    if (!m.tool_calls?.length) return m.content;
+    if (!m.tool_calls?.length) {
+      if (m.content?.trim()) return m.content;
+      // 空なら1回だけツール付きのまま聞き直す
+      if (empty++) break;
+      continue;
+    }
     messages.push(m);
     for (const { id, function: f } of m.tool_calls) {
       const args = typeof f.arguments === "string" ? JSON.parse(f.arguments) : f.arguments;
@@ -72,7 +82,12 @@ async function chat(ctx: Ctx, messages: any[], tools: Tool[], steps: number): Pr
       messages.push({ role: "tool", tool_call_id: id, content: String(content).slice(0, 8000) });
     }
   }
-  return (await ask()).content;
+  // ツールの後などに本文が空のことがあるので、応答を書くよう明示して聞き直す。ツールは実行済みなので最初からはやり直さない
+  messages.push({ role: "user", content: "(ツールはもう使えない。ここまでの内容をもとに応答の本文を書く)" });
+  for (let i = 0; i < 2; i++) {
+    const { content } = await ask();
+    if (content?.trim()) return content;
+  }
 }
 
 const strip = (bot: string, text = "") => text.replaceAll(`<@${bot}>`, "").trim();
